@@ -91,15 +91,32 @@ that screens darken some values that they receive.
 When you load image files, you are encouraged to create sRGB textures (with `SrgbTexture2d` instead
 of `Texture2d` for example).
 
-By default, SafeGL enables the `GL_FRAMEBUFFER_SRGB` trigger, which expects the output of your
-fragment shader to be in linear RGB and then turns it into sRGB before writing in the framebuffer.
-Sampling from an sRGB texture will convert the texture colors from sRGB to RGB. If you create a
-regular RGB texture and put sRGB data in it, then the result will be too bright.
+Sampling an sRGB texture converts its texels from sRGB to linear RGB. If you create a regular RGB
+texture and put sRGB data in it, the colors are too bright when the shader uses them as linear
+values.
+
+When drawing, the `outputs_srgb` flag of the program decides what happens to the colors written
+to an sRGB target:
+
+- With `outputs_srgb: true`, the default of `Program::from_source` and of `program!`, the fragment
+  shader outputs sRGB values: SafeGL disables `GL_FRAMEBUFFER_SRGB` and the colors are written as
+  they are.
+- With `outputs_srgb: false`, the fragment shader outputs linear RGB: SafeGL enables
+  `GL_FRAMEBUFFER_SRGB` and the colors are converted to sRGB when they are written.
+
+Targets that aren't sRGB are never converted. Likewise, `clear_color` takes linear values, which
+are converted for sRGB targets, and `clear_color_srgb` takes sRGB values, written as they are.
+
+OpenGL ES can only write to sRGB targets without the conversion with
+`GL_EXT_sRGB_write_control`. Without it, the colors are always converted, whatever `outputs_srgb`
+is, and `clear_color_srgb` behaves like `clear_color`.
 
 # Bindless textures
 
 *Bindless textures are a very recent feature that is supported only by recent hardware and
-drivers.* They require the `gl46` Cargo feature.
+drivers.* They are an extension of desktop OpenGL (`GL_ARB_bindless_texture`), so they need a
+desktop OpenGL level, and making a texture resident returns `BindlessTexturesNotSupportedError`
+when the driver doesn't have them.
 
 Without bindless textures, using a texture in a shader requires binding the texture to a specific
 bind point before drawing. This not only slows down rendering, but may also prevent you from
@@ -118,42 +135,101 @@ use std::fmt;
 
 use crate::image_format::FormatNotSupportedError;
 
+#[cfg(safegl_desktop)]
+pub(crate) use self::any::prepare_for_access;
 pub use self::any::{Dimensions, TextureAnyImage};
+pub use self::external::{is_external_texture_supported, ExternalTexture};
 pub use self::any::{TextureAny, TextureAnyLayer, TextureAnyLayerMipmap, TextureAnyMipmap};
-#[cfg(feature = "gl46")]
-#[cfg_attr(docsrs, doc(cfg(feature = "gl46")))]
+#[cfg(safegl_desktop)]
+#[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
 pub use self::bindless::{BindlessTexturesNotSupportedError, ResidentTexture, TextureHandle};
 pub use self::get_format::{GetFormatError, InternalFormat, InternalFormatType};
-#[cfg(feature = "gl46")]
-#[cfg_attr(docsrs, doc(cfg(feature = "gl46")))]
+#[cfg(any(safegl_gl43, safegl_gles30))]
+#[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles30))))]
+pub use self::ops::{copy_image, is_copy_image_supported, CopyImageError, CopyImageTarget};
+#[cfg(safegl_gl44)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl44)))]
+pub use self::ops::{is_clear_texture_supported, ClearTextureError};
+#[cfg(safegl_gl45)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl45)))]
 pub use self::ops::{
-    copy_image, is_clear_texture_supported, is_copy_image_supported,
-    is_texture_barrier_supported, texture_barrier, ClearTextureError, CopyImageError,
-    CopyImageTarget, TextureBarrierNotSupportedError,
+    is_texture_barrier_supported, texture_barrier, TextureBarrierNotSupportedError,
 };
+#[cfg(safegl_gl43)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl43)))]
+pub use self::ops::RegionOutOfBoundsError;
+pub use self::parameters::MipmapRangeError;
+#[cfg(any(safegl_gl43, safegl_gles31))]
+#[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles31))))]
+pub use self::view::TextureViewError;
+#[cfg(any(safegl_desktop, safegl_gles30))]
+#[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles30))))]
+pub use self::parameters::{Swizzle, SwizzleSource};
+#[cfg(any(safegl_gl43, safegl_gles31, safegl_webgl))]
+#[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles31, safegl_webgl))))]
+pub use self::parameters::{DepthStencilTextureMode, DepthStencilTextureModeError};
+pub use self::parameters::{AstcDecodePrecision, AstcDecodePrecisionError, SrgbOverrideError};
 pub use self::pixel::PixelValue;
+#[cfg(any(safegl_desktop, safegl_gles32))]
 pub use self::ty_support::is_cubemap_arrays_supported;
-pub use self::ty_support::{is_cubemaps_supported, is_texture_2d_multisample_array_supported};
-pub use self::ty_support::{is_texture_1d_array_supported, is_texture_3d_supported};
-pub use self::ty_support::{is_texture_1d_supported, is_texture_2d_supported};
-pub use self::ty_support::{is_texture_2d_array_supported, is_texture_2d_multisample_supported};
+#[cfg(safegl_desktop)]
+pub use self::ty_support::is_texture_1d_array_supported;
+#[cfg(safegl_desktop)]
+pub use self::ty_support::is_texture_1d_supported;
+#[cfg(any(safegl_desktop, safegl_gles32))]
+pub use self::ty_support::is_texture_2d_multisample_array_supported;
+#[cfg(any(safegl_desktop, safegl_gles31))]
+pub use self::ty_support::is_texture_2d_multisample_supported;
 pub use crate::image_format::{ClientFormat, TextureFormat};
-pub use crate::image_format::{CompressedFormat, DepthFormat, DepthStencilFormat, StencilFormat};
+pub use crate::image_format::{AstcBlockSize, AstcBlockSize3d, CompressedFormat};
+pub use crate::image_format::{DepthFormat, DepthStencilFormat};
+pub use crate::image_format::StencilFormat;
 pub use crate::image_format::{CompressedSrgbFormat, SrgbFormat};
 pub use crate::image_format::{
     UncompressedFloatFormat, UncompressedIntFormat, UncompressedUintFormat,
 };
 
-#[cfg(feature = "gl46")]
-#[cfg_attr(docsrs, doc(cfg(feature = "gl46")))]
+#[cfg(safegl_desktop)]
+#[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
 pub mod bindless;
+#[cfg(any(safegl_desktop, safegl_gles32))]
+#[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
 pub mod buffer_texture;
 pub mod pixel_buffer;
 
 mod any;
+mod es_upload;
+mod external;
 mod get_format;
-#[cfg(feature = "gl46")]
+#[cfg(any(safegl_gl43, safegl_gles30))]
 mod ops;
+mod parameters;
+#[cfg(safegl_desktop)]
+mod level_read;
+mod regions;
+#[cfg(safegl_gl45)]
+mod sub_image;
+
+/// Puts the row length, image height and skips of client images back to their default, for
+/// both uploads and downloads. Reads have an image height and skipped images on desktop OpenGL
+/// only.
+pub(crate) unsafe fn reset_client_layouts(ctxt: &mut crate::context::CommandContext<'_>) {
+    regions::UNPACK.reset(ctxt);
+    if ctxt.version.0 == crate::version::Api::Gl {
+        regions::PACK.reset(ctxt);
+    } else {
+        regions::PACK.reset_rows(ctxt);
+    }
+}
+#[cfg(any(safegl_gl43, safegl_gles31))]
+mod view;
+#[cfg(safegl_browser)]
+mod web_image;
+#[cfg(safegl_browser)]
+#[cfg_attr(docsrs, doc(cfg(safegl_browser)))]
+pub use self::web_image::{WebImageError, WebImageOptions, WebImageSource};
+#[cfg(safegl_browser)]
+pub(crate) use self::web_image::reset_options as reset_web_image_options;
 mod pixel;
 mod ty_support;
 
@@ -867,9 +943,12 @@ impl<P> Texture3dDataSink<P> for Vec<Vec<Vec<P>>>
 where
     P: Copy + Clone,
 {
+    /// The slices from the first to the last, each made of its rows from the bottom.
     #[inline]
-    fn from_raw(_data: Cow<'_, [P]>, _width: u32, _height: u32, _depth: u32) -> Self {
-        unimplemented!()
+    fn from_raw(data: Cow<'_, [P]>, width: u32, height: u32, _depth: u32) -> Self {
+        data.chunks((width * height) as usize)
+            .map(|slice| slice.chunks(width as usize).map(|row| row.to_vec()).collect())
+            .collect()
     }
 }
 
@@ -879,7 +958,8 @@ pub enum TextureCreationError {
     /// The requested format is not supported by the backend.
     FormatNotSupported,
 
-    /// The requested texture dimensions are not supported.
+    /// The requested texture dimensions are not supported, or the number of samples of a
+    /// multisample texture isn't one that its format has.
     DimensionsNotSupported,
 
     /// The type of texture (1D, multisample array, cubemap array, ...) is not supported by the
@@ -888,6 +968,14 @@ pub enum TextureCreationError {
 
     /// The size of the data doesn't match the texture dimensions.
     DataSizeMismatch,
+
+    /// Mipmaps can't be generated for the texture: it is multisampled, or the backend can't
+    /// generate mipmaps in its format, like the formats that aren't both color-renderable and
+    /// filterable on OpenGL ES.
+    MipmapsNotSupported,
+
+    /// The context is lost: nothing can be created in it.
+    ContextLost,
 }
 
 impl fmt::Display for TextureCreationError {
@@ -898,12 +986,100 @@ impl fmt::Display for TextureCreationError {
             DimensionsNotSupported => "The requested texture dimensions are not supported",
             TypeNotSupported => "The texture type is not supported by the backend",
             DataSizeMismatch => "The size of the data doesn't match the texture dimensions",
+            MipmapsNotSupported => "Mipmaps can't be generated for the texture",
+            ContextLost => "The context is lost",
         };
         fmt.write_str(desc)
     }
 }
 
 impl Error for TextureCreationError {}
+
+/// Error that can happen when uploading data to a texture.
+///
+/// New variants can be added without a major version, so matches need a wildcard arm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UploadError {
+    /// The region is outside of the texture, or its dimensions don't match the data.
+    OutOfBounds,
+
+    /// The browser refused the image written with `write_web_image`, with this message: an
+    /// image of another origin without the permission of its server, or an image that hasn't
+    /// loaded.
+    ImageRefused {
+        /// The message of the browser.
+        message: String,
+    },
+
+    /// The data doesn't have the size that the region needs in its format.
+    DataSizeMismatch {
+        /// The size in bytes that the region needs.
+        expected: usize,
+        /// The size in bytes of the data.
+        obtained: usize,
+    },
+
+    /// The backend doesn't support uploading data in this format to this texture.
+    FormatNotSupported,
+
+    /// OpenGL can't upload data to multisample textures; draw to them instead.
+    MultisampleTexture,
+
+    /// The pixel buffer to upload from belongs to another context than the texture. OpenGL
+    /// objects can only be used with the context that created them.
+    ContextMismatch,
+
+    /// The pixel buffer doesn't hold enough pixels for the region.
+    BufferTooSmall,
+
+    /// The region of a compressed texture doesn't start on the blocks of its format (4 × 4
+    /// texels), or doesn't end on them or on the edge of the image.
+    MisalignedBlocks,
+
+    /// Uploading this way isn't supported by the backend: boxes of compressed client images
+    /// need OpenGL 4.2 or `GL_ARB_compressed_texture_pixel_storage`, and the regions of ETC1 and
+    /// PVRTC textures can't be written: only their whole levels.
+    NotSupported,
+}
+
+impl fmt::Display for UploadError {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UploadError::OutOfBounds => fmt.write_str(
+                "The region is outside of the texture, or its dimensions don't match the data",
+            ),
+            UploadError::ImageRefused { message } => {
+                write!(fmt, "The browser refused the image: {}", message)
+            }
+            UploadError::DataSizeMismatch { expected, obtained } => write!(
+                fmt,
+                "The data has {} bytes, but the region needs {}",
+                obtained, expected
+            ),
+            UploadError::FormatNotSupported => fmt.write_str(
+                "The backend doesn't support uploading data in this format to this texture",
+            ),
+            UploadError::MultisampleTexture => {
+                fmt.write_str("OpenGL can't upload data to multisample textures")
+            }
+            UploadError::ContextMismatch => fmt.write_str(
+                "The pixel buffer belongs to another context than the texture",
+            ),
+            UploadError::BufferTooSmall => {
+                fmt.write_str("The pixel buffer doesn't hold enough pixels for the region")
+            }
+            UploadError::MisalignedBlocks => {
+                fmt.write_str("The region doesn't fit the blocks of the compressed texture")
+            }
+            UploadError::NotSupported => {
+                fmt.write_str("Uploading this way is not supported by the backend")
+            }
+        }
+    }
+}
+
+impl Error for UploadError {}
 
 impl From<FormatNotSupportedError> for TextureCreationError {
     #[inline]

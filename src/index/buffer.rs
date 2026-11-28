@@ -140,8 +140,12 @@ where
             return Err(CreationError::IndexTypeNotSupported);
         }
 
+        let buffer = Buffer::new(facade, data, BufferType::ElementArrayBuffer, mode)?;
+        let bytes =
+            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, size_of_val(data)) };
+        buffer.as_slice_any().set_index_size(size_of::<T>(), bytes);
         Ok(IndexBuffer {
-            buffer: Buffer::new(facade, data, BufferType::ElementArrayBuffer, mode)?,
+            buffer,
             primitives: prim,
         })
     }
@@ -216,8 +220,10 @@ where
             return Err(CreationError::IndexTypeNotSupported);
         }
 
+        let buffer = Buffer::empty_array(facade, BufferType::ElementArrayBuffer, len, mode)?;
+        buffer.as_slice_any().set_index_size(size_of::<T>(), &[]);
         Ok(IndexBuffer {
-            buffer: Buffer::empty_array(facade, BufferType::ElementArrayBuffer, len, mode)?,
+            buffer,
             primitives: prim,
         })
     }
@@ -240,6 +246,43 @@ where
         self.buffer.slice(range).map(|b| IndexBufferSlice {
             buffer: b,
             primitives: self.primitives,
+        })
+    }
+
+    /// Builds an indices source that draws several ranges of the indices with one call
+    /// (`glMultiDrawElements`), on desktop OpenGL, on OpenGL ES with `GL_EXT_multi_draw_arrays`
+    /// and on WebGL with `WEBGL_multi_draw`, and one by one elsewhere. The ranges must be in the
+    /// buffer, and the draw has no instances.
+    #[inline]
+    pub fn ranges<'a>(&'a self, ranges: &'a [std::ops::Range<usize>]) -> IndicesSource<'a> {
+        IndicesSource::IndexBufferRanges {
+            buffer: self.buffer.as_slice_any(),
+            data_type: self.get_indices_type(),
+            primitives: self.primitives,
+            ranges,
+            base_vertices: None,
+        }
+    }
+
+    /// Like `ranges`, with a value added to the indices of each range
+    /// (`glMultiDrawElementsBaseVertex`). Returns `None` if there isn't one value per range.
+    /// Drawing it returns `DrawError::DrawRangesNotSupported` where the backend has no base
+    /// vertices.
+    #[inline]
+    pub fn ranges_with_base_vertices<'a>(
+        &'a self,
+        ranges: &'a [std::ops::Range<usize>],
+        base_vertices: &'a [i32],
+    ) -> Option<IndicesSource<'a>> {
+        if ranges.len() != base_vertices.len() {
+            return None;
+        }
+        Some(IndicesSource::IndexBufferRanges {
+            buffer: self.buffer.as_slice_any(),
+            data_type: self.get_indices_type(),
+            primitives: self.primitives,
+            ranges,
+            base_vertices: Some(base_vertices),
         })
     }
 }

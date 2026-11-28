@@ -60,13 +60,14 @@ mod screenshot {
                 safegl::texture::Texture2d::empty(facade, dimensions.0, dimensions.1).unwrap();
             let framebuffer = safegl::framebuffer::SimpleFrameBuffer::new(facade, &texture).unwrap();
             framebuffer.blit_from_frame(
+                facade.get_context(),
                 &rect,
                 &blit_target,
                 safegl::uniforms::MagnifySamplerFilter::Nearest,
-            );
+            ).unwrap();
 
             // Read the texture into new pixel buffer
-            let pixel_buffer = texture.read_to_pixel_buffer();
+            let pixel_buffer = texture.read_to_pixel_buffer().unwrap();
 
             AsyncScreenshotTask {
                 target_frame,
@@ -187,6 +188,34 @@ impl ApplicationContext for Application {
 
             // compiling shaders and linking them together
             program: program!(display,
+                330 => {
+                    vertex: "
+                        #version 330
+
+                        uniform lowp mat4 matrix;
+
+                        in lowp vec2 position;
+                        in lowp vec3 color;
+
+                        out lowp vec3 vColor;
+
+                        void main() {
+                            gl_Position = vec4(position, 0.0, 1.0) * matrix;
+                            vColor = color;
+                        }
+                    ",
+
+                    fragment: "
+                        #version 330
+
+                        out vec4 f_color;
+                        in lowp vec3 vColor;
+
+                        void main() {
+                            f_color = vec4(vColor, 1.0);
+                        }
+                    "
+                },
                 100 => {
                     vertex: "
                         #version 100

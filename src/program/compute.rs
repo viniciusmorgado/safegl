@@ -11,17 +11,22 @@ use std::os::raw;
 use fnv::FnvHasher;
 
 use crate::CapabilitiesSource;
+use crate::DrawError;
 use crate::GlObject;
 use crate::ProgramExt;
 use crate::RawUniformValue;
 
-use crate::program::{
-    Binary, GetBinaryError, ProgramCreationError, SpirvEntryPoint, COMPILER_GLOBAL_LOCK,
-};
+#[cfg(safegl_gl46)]
+use crate::program::SpirvEntryPoint;
+#[cfg(any(safegl_gl41, safegl_gles30))]
+use crate::program::{Binary, GetBinaryError};
+use crate::program::{ProgramCreationError, COMPILER_GLOBAL_LOCK};
 
 use crate::program::reflection::{ShaderStage, SubroutineData};
 use crate::program::reflection::{Uniform, UniformBlock};
-use crate::program::shader::{build_shader, build_spirv_shader, check_shader_type_compatibility};
+#[cfg(safegl_gl46)]
+use crate::program::shader::build_spirv_shader;
+use crate::program::shader::{build_shader, check_shader_type_compatibility};
 
 use crate::program::raw::RawProgram;
 
@@ -57,11 +62,25 @@ impl ComputeShader {
         let shader = build_shader(facade, gl::COMPUTE_SHADER, src)?;
 
         Ok(ComputeShader {
-            raw: RawProgram::from_shaders(facade, &[shader], false, false, false, None)?,
+            raw: RawProgram::from_shaders(
+                facade,
+                &[shader],
+                false,
+                false,
+                false,
+                None,
+                None,
+                Default::default(),
+                None,
+                None,
+            )?,
         })
     }
 
-    /// Builds a new compute shader from SPIR-V module.
+    /// Builds a new compute shader from SPIR-V module. See `SpirvEntryPoint` for the names of
+    /// the resources of the shader.
+    #[cfg(safegl_gl46)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl46)))]
     #[inline]
     pub fn from_spirv<F: ?Sized>(
         facade: &F,
@@ -72,15 +91,28 @@ impl ComputeShader {
     {
         let _lock = COMPILER_GLOBAL_LOCK.lock();
 
-        let shader = build_spirv_shader(facade, gl::COMPUTE_SHADER, spirv)?;
+        let (shader, module) = build_spirv_shader(facade, gl::COMPUTE_SHADER, spirv)?;
 
         Ok(ComputeShader {
-            raw: RawProgram::from_shaders(facade, &[shader], false, false, false, None)?,
+            raw: RawProgram::from_shaders(
+                facade,
+                &[shader],
+                false,
+                false,
+                false,
+                None,
+                None,
+                Default::default(),
+                Some(&[module]),
+                None,
+            )?,
         })
     }
 
     /// Builds a new compute shader from some binary.
     #[inline]
+    #[cfg(any(safegl_gl41, safegl_gles30))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl41, safegl_gles30))))]
     pub fn from_binary<F: ?Sized>(
         facade: &F,
         data: Binary,
@@ -95,29 +127,65 @@ impl ComputeShader {
         })
     }
 
+    /// Returns the size of the local work groups of the compute shader, from its
+    /// `layout(local_size_x = ..., local_size_y = ..., local_size_z = ...) in;` declaration
+    /// (`GL_COMPUTE_WORK_GROUP_SIZE`).
+    #[inline]
+    pub fn work_group_size(&self) -> [u32; 3] {
+        self.raw.compute_work_group_size()
+    }
+
     /// Executes the compute shader.
     ///
     /// `x * y * z` work groups will be started. The current work group can be retrieved with
     /// `gl_WorkGroupID`. Inside each work group, additional local work groups can be started
     /// depending on the attributes of the compute shader itself.
+    ///
+    /// Returns an error if the uniforms don't match the program, or if there are more work groups
+    /// than the backend supports.
     #[inline]
-    pub fn execute<U>(&self, uniforms: U, x: u32, y: u32, z: u32)
+    pub fn execute<U>(&self, uniforms: U, x: u32, y: u32, z: u32) -> Result<(), DrawError>
     where
         U: Uniforms,
     {
-        unsafe { self.raw.dispatch_compute(uniforms, x, y, z) }.unwrap(); // FIXME: return error
+        unsafe { self.raw.dispatch_compute(uniforms, x, y, z, &[]) }
     }
 
     /// Executes the compute shader.
     ///
     /// This is similar to `execute`, except that the parameters are stored in a buffer.
     #[inline]
-    pub fn execute_indirect<U>(&self, uniforms: U, buffer: BufferSlice<'_, ComputeCommand>)
+    pub fn execute_indirect<U>(
+        &self,
+        uniforms: U,
+        buffer: BufferSlice<'_, ComputeCommand>,
+    ) -> Result<(), DrawError>
     where
         U: Uniforms,
     {
-        unsafe { self.raw.dispatch_compute_indirect(uniforms, buffer) }.unwrap();
-        // FIXME: return error
+        unsafe { self.raw.dispatch_compute_indirect(uniforms, buffer, &[]) }
+    }
+
+    /// Executes the compute shader like `execute`, while the queries count their pipeline
+    /// statistics, such as `PipelineStatistic::ComputeShaderInvocations`. Like the queries of
+    /// draws, a query keeps counting through the dispatches and draws that follow each other
+    /// and are given it; each query must count another statistic, or this returns
+    /// `DrawError::WrongQueryOperation`.
+    #[cfg(safegl_gl46)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl46)))]
+    #[inline]
+    pub fn execute_with_statistics<U>(
+        &self,
+        uniforms: U,
+        x: u32,
+        y: u32,
+        z: u32,
+        statistics: &[&crate::draw_parameters::PipelineStatisticsQuery],
+    ) -> Result<(), DrawError>
+    where
+        U: Uniforms,
+    {
+        unsafe { self.raw.dispatch_compute(uniforms, x, y, z, statistics) }
     }
 
     /// Returns the program's compiled binary.
@@ -125,6 +193,8 @@ impl ComputeShader {
     /// You can store the result in a file, then reload it later. This avoids having to compile
     /// the source code every time.
     #[inline]
+    #[cfg(any(safegl_gl41, safegl_gles30))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl41, safegl_gles30))))]
     pub fn get_binary(&self) -> Result<Binary, GetBinaryError> {
         self.raw.get_binary()
     }
@@ -195,6 +265,18 @@ impl fmt::Debug for ComputeShader {
     }
 }
 
+#[cfg(any(safegl_gl43, safegl_gles30))]
+impl crate::debug::sealed::Labeled for ComputeShader {
+    fn labeled_object(
+        &self,
+    ) -> (&crate::context::Context, crate::debug::sealed::LabeledObject) {
+        (
+            ProgramExt::get_context(self),
+            crate::debug::sealed::LabeledObject::Object(crate::gl::PROGRAM, self.get_id().0.get()),
+        )
+    }
+}
+
 impl GlObject for ComputeShader {
     type Id = glow::Program;
 
@@ -205,6 +287,11 @@ impl GlObject for ComputeShader {
 }
 
 impl ProgramExt for ComputeShader {
+    #[inline]
+    fn get_context(&self) -> &crate::context::Context {
+        self.raw.get_context()
+    }
+
     #[inline]
     fn use_program(&self, ctxt: &mut CommandContext<'_>) {
         self.raw.use_program(ctxt)
@@ -256,6 +343,16 @@ impl ProgramExt for ComputeShader {
     #[inline]
     fn get_uniform(&self, name: &str) -> Option<&Uniform> {
         self.raw.get_uniform(name)
+    }
+
+    #[inline]
+    fn get_uniforms(&self) -> &HashMap<String, Uniform, BuildHasherDefault<FnvHasher>> {
+        self.raw.get_uniforms()
+    }
+
+    #[inline]
+    fn is_uniform_set(&self, location: gl::types::GLint) -> bool {
+        self.raw.is_uniform_set(location)
     }
 
     #[inline]

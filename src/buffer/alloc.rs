@@ -7,7 +7,7 @@ use crate::version::Version;
 use crate::CapabilitiesSource;
 use crate::ContextExt;
 use crate::GlObject;
-use crate::TransformFeedbackSessionExt;
+use crate::TransformFeedbackExt;
 use glow::HasContext;
 use std::cell::Cell;
 use std::error::Error;
@@ -16,8 +16,8 @@ use std::os::raw;
 use std::rc::Rc;
 use std::{fmt, mem, ptr};
 
-use crate::buffer::{BufferCreationError, BufferMode, BufferType, Content};
-use crate::vertex::TransformFeedbackSession;
+use crate::buffer::{AnyBitPattern, BufferCreationError, BufferMode, BufferType, Content};
+use crate::vertex::TransformFeedback;
 use crate::vertex_array_object::VertexAttributesSystem;
 
 use crate::version::{is_webgl, Api};
@@ -48,10 +48,24 @@ impl fmt::Display for ReadError {
 impl Error for ReadError {}
 
 /// Error that can happen when copying data between buffers.
+///
+/// New variants can be added without a major version, so matches need a wildcard arm.
 #[derive(Debug, Copy, Clone)]
+#[non_exhaustive]
 pub enum CopyError {
     /// The backend doesn't support copying between buffers.
     NotSupported,
+
+    /// The target belongs to another context than the source. OpenGL objects can only be used
+    /// with the context that created them.
+    ContextMismatch,
+
+    /// The target is smaller than the source.
+    TargetTooSmall,
+
+    /// One buffer is an index buffer and the other one isn't, which WebGL can't copy between:
+    /// its index buffers never hold other data.
+    IndexBufferMismatch,
 }
 
 impl fmt::Display for CopyError {
@@ -59,6 +73,9 @@ impl fmt::Display for CopyError {
         use self::CopyError::*;
         let desc = match *self {
             NotSupported => "The backend doesn't support copying between buffers",
+            ContextMismatch => "The target belongs to another context than the source",
+            TargetTooSmall => "The target is smaller than the source",
+            IndexBufferMismatch => "WebGL can't copy between an index buffer and another buffer",
         };
         fmt.write_str(desc)
     }
@@ -99,6 +116,19 @@ pub struct Alloc {
 
     /// ID of the draw call where the buffer was last written as an SSBO.
     latest_shader_write: Cell<u64>,
+
+    /// The size of the indices of an index buffer, 0 for the other buffers.
+    index_size: Cell<usize>,
+
+    /// Whether the indices may hold the largest value of their type, at which WebGL always
+    /// restarts primitives. Only tracked on WebGL, where the content of an index buffer is only
+    /// written from the client: uploads, mappings (which are copies there) and copies from other
+    /// index buffers. WebGL creates buffers filled with zeros.
+    holds_restart_index: Cell<bool>,
+
+    /// Whether the buffer can be mapped. The storage of imported memory can't
+    /// (`glBufferStorageMemEXT`): it is read through a copy on OpenGL ES.
+    mappable: bool,
 }
 
 impl Alloc {
@@ -132,6 +162,9 @@ impl Alloc {
             creation_mode: mode,
             mapped: Cell::new(false),
             latest_shader_write: Cell::new(0),
+            index_size: Cell::new(0),
+            holds_restart_index: Cell::new(false),
+            mappable: true,
         })
     }
 
@@ -161,6 +194,64 @@ impl Alloc {
             creation_mode: mode,
             mapped: Cell::new(false),
             latest_shader_write: Cell::new(0),
+            index_size: Cell::new(0),
+            holds_restart_index: Cell::new(false),
+            mappable: true,
+        })
+    }
+
+    /// Builds a buffer of `size` bytes whose storage is the memory object `memory` from `offset`
+    /// (`glBufferStorageMemEXT`), written through copies like the immutable buffers.
+    ///
+    /// # Safety
+    ///
+    /// `memory` must be a memory object of the context, holding `size` bytes from `offset`.
+    #[cfg(unix)]
+    pub(crate) unsafe fn from_memory<F: ?Sized>(
+        facade: &F,
+        memory: u32,
+        offset: u64,
+        size: usize,
+        ty: BufferType,
+    ) -> Result<Alloc, BufferCreationError>
+    where
+        F: Facade,
+    {
+        let mut ctxt = facade.get_context().make_current();
+        if ctxt.objects_lost() {
+            return Err(BufferCreationError::ContextLost);
+        }
+        let id = ctxt
+            .glow
+            .create_buffer()
+            .map_err(|_| BufferCreationError::ContextLost)?;
+        let bind = bind_buffer(&mut ctxt, Some(id), ty);
+        for _ in 0..8 {
+            if ctxt.glow.get_error() == gl::NO_ERROR {
+                break;
+            }
+        }
+        #[cfg(not(safegl_browser))]
+        ctxt.extra
+            .BufferStorageMemEXT(bind, size as isize, memory, offset);
+        if ctxt.glow.get_error() != gl::NO_ERROR {
+            destroy_buffer(&mut ctxt, id);
+            return Err(BufferCreationError::OutOfMemory);
+        }
+        Ok(Alloc {
+            context: facade.get_context().clone(),
+            id,
+            ty,
+            size,
+            persistent_mapping: None,
+            immutable: true,
+            created_with_buffer_storage: true,
+            creation_mode: BufferMode::Immutable,
+            mapped: Cell::new(false),
+            latest_shader_write: Cell::new(0),
+            index_size: Cell::new(0),
+            holds_restart_index: Cell::new(false),
+            mappable: false,
         })
     }
 
@@ -182,6 +273,44 @@ impl Alloc {
         self.persistent_mapping.is_some()
     }
 
+    /// Makes the buffer an index buffer of indices of `size` bytes, and records whether its
+    /// `content`, written when it was created, holds the restart index (see `note_write`).
+    pub fn set_index_size(&self, size: usize, content: &[u8]) {
+        self.index_size.set(size);
+        self.note_write(0, content);
+    }
+
+    /// Returns true if the buffer is an index buffer whose indices may hold the largest value of
+    /// their type, on WebGL.
+    pub fn may_hold_restart_index(&self) -> bool {
+        self.holds_restart_index.get()
+    }
+
+    /// Records whether `bytes`, written at `offset`, hold the largest value of the indices of an
+    /// index buffer, on WebGL. A write of the whole buffer replaces what was known; others can
+    /// only add restart indices.
+    fn note_write(&self, offset: usize, bytes: &[u8]) {
+        let size = self.index_size.get();
+        if !is_webgl() || size == 0 {
+            return;
+        }
+        // the indices that the bytes cover entirely
+        let first = offset.div_ceil(size) * size - offset;
+        let holds = bytes
+            .get(first.min(bytes.len())..)
+            .unwrap_or_default()
+            .chunks_exact(size)
+            .any(|index| index.iter().all(|&byte| byte == 0xff));
+        let partial = first != 0 || (bytes.len() - first.min(bytes.len())) % size != 0;
+        if offset == 0 && bytes.len() == self.size {
+            self.holds_restart_index.set(holds);
+        } else if holds || partial {
+            // an index written in part may become the restart index
+            self.holds_restart_index
+                .set(self.holds_restart_index.get() || holds || partial);
+        }
+    }
+
     /// Changes the type of the buffer. Returns `Err` if this is forbidden.
     pub fn set_type(mut self, ty: BufferType) -> Result<Alloc, Alloc> {
         // FIXME: return Err for GLES2
@@ -201,7 +330,7 @@ impl Alloc {
     /// Ensures that the buffer isn't used by the transform feedback process.
     #[inline]
     fn assert_not_transform_feedback(&self, ctxt: &mut CommandContext<'_>) {
-        TransformFeedbackSession::ensure_buffer_out_of_transform_feedback(ctxt, self.id);
+        TransformFeedback::ensure_buffer_out_of_transform_feedback(ctxt, self.id);
     }
 
     /// Calls `glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT)` if necessary.
@@ -302,8 +431,8 @@ impl Alloc {
     }
 
     /// Makes sure that the buffer is bound to the `GL_QUERY_BUFFER` and calls
-    /// `glMemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT)` if necessary.
-    #[cfg(feature = "gl46")]
+    /// `glMemoryBarrier(GL_QUERY_BUFFER_BARRIER_BIT)` if necessary.
+    #[cfg(safegl_gl44)]
     pub fn prepare_and_bind_for_query(&self, ctxt: &mut CommandContext<'_>) {
         assert!(
             ctxt.version >= &Version(Api::Gl, 4, 4)
@@ -314,7 +443,7 @@ impl Alloc {
         self.assert_unmapped(ctxt);
         self.assert_not_transform_feedback(ctxt);
 
-        if self.latest_shader_write.get() >= ctxt.state.latest_memory_barrier_pixel_buffer {
+        if self.latest_shader_write.get() >= ctxt.state.latest_memory_barrier_query_buffer {
             unsafe {
                 ctxt.glow.memory_barrier(glow::QUERY_BUFFER_BARRIER_BIT);
             }
@@ -327,7 +456,7 @@ impl Alloc {
     }
 
     /// Makes sure that nothing is bound to `GL_QUERY_BUFFER`.
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     #[inline]
     pub fn unbind_query(ctxt: &mut CommandContext<'_>) {
         unsafe {
@@ -353,9 +482,28 @@ impl Alloc {
         }
     }
 
+    /// Makes sure that the buffer is bound to the `GL_PARAMETER_BUFFER` and calls
+    /// `glMemoryBarrier(GL_COMMAND_BARRIER_BIT)` if necessary.
+    #[cfg(safegl_gl46)]
+    pub fn prepare_and_bind_for_parameter(&self, ctxt: &mut CommandContext<'_>) {
+        self.assert_unmapped(ctxt);
+        self.assert_not_transform_feedback(ctxt);
+
+        if self.latest_shader_write.get() >= ctxt.state.latest_memory_barrier_command {
+            unsafe {
+                ctxt.glow.memory_barrier(glow::COMMAND_BARRIER_BIT);
+            }
+            ctxt.state.latest_memory_barrier_command = ctxt.state.next_draw_call_id;
+        }
+
+        unsafe {
+            bind_buffer(ctxt, Some(self.id), BufferType::ParameterBuffer);
+        }
+    }
+
     /// Makes sure that the buffer is bound to the `GL_DISPATCH_INDIRECT_BUFFER` and calls
     /// `glMemoryBarrier(GL_COMMAND_BARRIER_BIT)` if necessary.
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     pub fn prepare_and_bind_for_dispatch_indirect(&self, ctxt: &mut CommandContext<'_>) {
         self.assert_unmapped(ctxt);
         self.assert_not_transform_feedback(ctxt);
@@ -395,7 +543,7 @@ impl Alloc {
 
     /// Makes sure that the buffer is bound to the indexed `GL_SHARED_STORAGE_BUFFER` point and calls
     /// `glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT)` if necessary.
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     pub fn prepare_and_bind_for_shared_storage(
         &self,
         ctxt: &mut CommandContext<'_>,
@@ -419,7 +567,7 @@ impl Alloc {
 
     /// Makes sure that the buffer is bound to the indexed `GL_ATOMIC_COUNTER_BUFFER` point and calls
     /// `glMemoryBarrier(GL_ATOMIC_COUNTER_BARRIER_BIT)` if necessary.
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl42, safegl_gles31))]
     pub fn prepare_and_bind_for_atomic_counter(
         &self,
         ctxt: &mut CommandContext<'_>,
@@ -441,8 +589,9 @@ impl Alloc {
         self.latest_shader_write.set(ctxt.state.next_draw_call_id); // TODO: put this somewhere else
     }
 
-    /// Binds the buffer to `GL_TRANSFORM_FEEDBACk_BUFFER` regardless of the current transform
-    /// feedback object.
+    /// Binds the buffer to an index of `GL_TRANSFORM_FEEDBACK_BUFFER` of the bound transform
+    /// feedback object, and calls `glMemoryBarrier(GL_TRANSFORM_FEEDBACK_BARRIER_BIT)` if
+    /// necessary.
     #[inline]
     pub fn bind_to_transform_feedback(
         &self,
@@ -450,7 +599,56 @@ impl Alloc {
         index: gl::types::GLuint,
         range: Range<usize>,
     ) {
-        self.indexed_bind(ctxt, BufferType::TransformFeedbackBuffer, index, range);
+        if self.latest_shader_write.get() >= ctxt.state.latest_memory_barrier_transform_feedback {
+            unsafe {
+                ctxt.glow
+                    .memory_barrier(glow::TRANSFORM_FEEDBACK_BARRIER_BIT);
+            }
+            ctxt.state.latest_memory_barrier_transform_feedback = ctxt.state.next_draw_call_id;
+        }
+        self.assert_unmapped(ctxt);
+
+        // the indexed bindings belong to the bound transform feedback object, so they aren't
+        // cached with the other indexed bindings of the context
+        unsafe {
+            ctxt.glow.bind_buffer_range(
+                glow::TRANSFORM_FEEDBACK_BUFFER,
+                index,
+                Some(self.id),
+                range.start as i32,
+                (range.end - range.start) as i32,
+            );
+        }
+        ctxt.state.transform_feedback_buffer_binding = Some(self.id);
+    }
+
+    /// Calls `glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)` if necessary, before a buffer
+    /// texture of the buffer is bound to an image unit, and records the shader write that the
+    /// image unit may make.
+    #[cfg(any(safegl_gl42, safegl_gles32))]
+    pub fn prepare_for_image_access(&self, ctxt: &mut CommandContext<'_>, will_write: bool) {
+        self.assert_unmapped(ctxt);
+        if self.latest_shader_write.get() >= ctxt.state.latest_memory_barrier_shader_image_access {
+            unsafe {
+                ctxt.glow.memory_barrier(glow::SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            }
+            ctxt.state.latest_memory_barrier_shader_image_access = ctxt.state.next_draw_call_id;
+        }
+        if will_write {
+            self.latest_shader_write.set(ctxt.state.next_draw_call_id);
+        }
+    }
+
+    /// Calls `glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT)` if necessary, before a buffer
+    /// texture of the buffer is sampled.
+    pub fn prepare_for_texture_fetch(&self, ctxt: &mut CommandContext<'_>) {
+        self.assert_unmapped(ctxt);
+        if self.latest_shader_write.get() >= ctxt.state.latest_memory_barrier_texture_fetch {
+            unsafe {
+                ctxt.glow.memory_barrier(glow::TEXTURE_FETCH_BARRIER_BIT);
+            }
+            ctxt.state.latest_memory_barrier_texture_fetch = ctxt.state.next_draw_call_id;
+        }
     }
 
     /// Makes sure that the buffer is bound to a specific bind point.
@@ -510,6 +708,10 @@ impl Alloc {
         D: Content,
     {
         assert!(offset_bytes + mem::size_of_val(data) <= self.size);
+        self.note_write(
+            offset_bytes,
+            std::slice::from_raw_parts(data.to_void_ptr() as *const u8, mem::size_of_val(data)),
+        );
 
         if self.persistent_mapping.is_some() {
             let mapping = Mapping {
@@ -570,7 +772,8 @@ impl Alloc {
             let data_bytes =
                 std::slice::from_raw_parts(data.to_void_ptr() as *const u8, mem::size_of_val(data));
 
-            if ctxt.version >= &Version(Api::Gl, 4, 5) {
+            if ctxt.version >= &Version(Api::Gl, 4, 5) || ctxt.extensions.gl_arb_direct_state_access
+            {
                 ctxt.glow
                     .named_buffer_sub_data_u8_slice(self.id, offset_bytes as i32, data_bytes)
             } else {
@@ -667,12 +870,15 @@ impl Alloc {
         if let Some(existing_mapping) = self.persistent_mapping {
             // TODO: optimize so that it's not always necessary to make the context current
             let mut ctxt = self.context.make_current();
-            // shader writes must also be made visible to the persistent mapping that the CPU reads
+            // shader writes must also be made visible to the persistent mapping that the CPU reads,
+            // which only sees them once the barrier has completed
             if self.latest_shader_write.get() >= ctxt.state.latest_memory_barrier_buffer_update {
                 ctxt.glow.memory_barrier(
                     glow::BUFFER_UPDATE_BARRIER_BIT | glow::CLIENT_MAPPED_BUFFER_BARRIER_BIT,
                 );
                 ctxt.state.latest_memory_barrier_buffer_update = ctxt.state.next_draw_call_id;
+                let fence = crate::sync::new_linear_sync_fence(&mut ctxt);
+                crate::sync::wait_linear_sync_fence_and_drop(fence, &mut ctxt);
             }
 
             let data = (existing_mapping as *mut u8).add(bytes_range.start);
@@ -858,6 +1064,13 @@ impl Alloc {
                         write,
                     )
                     .expect("Buffer mapping is not supported by the backend");
+                    // below OpenGL 4.2 without `GL_ARB_map_buffer_alignment`, the pointer may
+                    // not be aligned for the content: it is then copied to aligned memory
+                    if ptr as usize % D::alignment() != 0 {
+                        unmap_buffer(&mut ctxt, self.id, self.ty);
+                        drop(ctxt);
+                        return self.map_shadow_copy(bytes_range, read, write);
+                    }
                     self.mapped.set(true);
                     ptr
                 };
@@ -955,7 +1168,7 @@ impl Alloc {
     ///
     pub unsafe fn read<D: ?Sized>(&self, range: Range<usize>) -> Result<D::Owned, ReadError>
     where
-        D: Content,
+        D: Content + AnyBitPattern,
     {
         let size_to_read = range.end - range.start;
 
@@ -992,21 +1205,99 @@ impl Alloc {
                         std::slice::from_raw_parts_mut(output as *mut D as *mut u8, size_to_read),
                     );
                 } else if size_to_read != 0 {
-                    let mapping =
-                        map_buffer(&mut ctxt, self.id, self.ty, range.clone(), true, false)
-                            .filter(|mapping| !mapping.is_null())
-                            .ok_or(ReadError::NotSupported)?;
-                    ptr::copy_nonoverlapping(
-                        mapping as *const u8,
-                        output as *mut D as *mut u8,
-                        size_to_read,
-                    );
-                    unmap_buffer(&mut ctxt, self.id, self.ty);
+                    // a buffer that can't be mapped is copied to one that can
+                    let (id, ty, mapped_range) = if self.mappable {
+                        (self.id, self.ty, range.clone())
+                    } else {
+                        let (copy, _, _, _) = create_buffer::<()>(
+                            &mut ctxt,
+                            size_to_read,
+                            None,
+                            BufferType::CopyWriteBuffer,
+                            BufferMode::Dynamic,
+                        )
+                        .map_err(|_| ReadError::NotSupported)?;
+                        copy_buffer(&mut ctxt, self.id, range.start, copy, 0, size_to_read)
+                            .map_err(|_| ReadError::NotSupported)?;
+                        (copy, BufferType::CopyWriteBuffer, 0..size_to_read)
+                    };
+                    let mapping = map_buffer(&mut ctxt, id, ty, mapped_range, true, false)
+                        .filter(|mapping| !mapping.is_null());
+                    if let Some(mapping) = mapping {
+                        ptr::copy_nonoverlapping(
+                            mapping as *const u8,
+                            output as *mut D as *mut u8,
+                            size_to_read,
+                        );
+                        unmap_buffer(&mut ctxt, id, ty);
+                    }
+                    if id != self.id {
+                        destroy_buffer(&mut ctxt, id);
+                    }
+                    mapping.ok_or(ReadError::NotSupported)?;
                 }
 
                 Ok(())
             })
         }
+    }
+
+    /// Fills the bytes of `range` with copies of `value` (`glClearBufferSubData`).
+    ///
+    /// With persistent-mapped buffers you must create a sync fence *after* this operation.
+    ///
+    /// # Panic
+    ///
+    /// Panics if the range is out of the buffer.
+    #[cfg(safegl_gl43)]
+    pub fn clear<V>(
+        &self,
+        range: Range<usize>,
+        value: &V,
+    ) -> Result<(), crate::buffer::ClearBufferError>
+    where
+        V: crate::buffer::ClearValue,
+    {
+        // the ranges come from slices, which are always inside their buffer
+        assert!(range.start <= range.end && range.end <= self.size);
+
+        let mut ctxt = self.context.make_current();
+        if !(ctxt.version >= &Version(Api::Gl, 4, 3) || ctxt.extensions.gl_arb_clear_buffer_object)
+        {
+            return Err(crate::buffer::ClearBufferError::NotSupported);
+        }
+        if range.is_empty() {
+            return Ok(());
+        }
+
+        // shader writes must be done before, and the buffer must be out of transform feedback
+        self.barrier_for_buffer_update(&mut ctxt);
+        self.assert_unmapped(&mut ctxt);
+        self.assert_not_transform_feedback(&mut ctxt);
+
+        let (internal_format, format, ty) = V::clear_format();
+        let offset = range.start as gl::types::GLintptr;
+        let size = (range.end - range.start) as gl::types::GLsizeiptr;
+        let data = value as *const V as *const raw::c_void;
+        unsafe {
+            if ctxt.version >= &Version(Api::Gl, 4, 5) || ctxt.extensions.gl_arb_direct_state_access {
+                ctxt.extra.ClearNamedBufferSubData(
+                    self.id.raw_name(),
+                    internal_format,
+                    offset,
+                    size,
+                    format,
+                    ty,
+                    data,
+                );
+            } else {
+                let bind = bind_buffer(&mut ctxt, Some(self.id), self.ty);
+                ctxt.extra
+                    .ClearBufferSubData(bind, internal_format, offset, size, format, ty, data);
+            }
+        }
+
+        Ok(())
     }
 
     /// Copies data from this buffer to another one.
@@ -1015,7 +1306,7 @@ impl Alloc {
     ///
     /// # Panic
     ///
-    /// Panics if the offset/sizes are out of range.
+    /// Panics if the range is out of the source.
     ///
     pub fn copy_to(
         &self,
@@ -1023,14 +1314,40 @@ impl Alloc {
         target: &Alloc,
         dest_offset: usize,
     ) -> Result<(), CopyError> {
-        // TODO: read+write manually
-        // TODO: check that the other buffer belongs to the same context
+        // OpenGL objects can only be used with the context that created them
+        if !Rc::ptr_eq(&self.context, &target.context) {
+            return Err(CopyError::ContextMismatch);
+        }
 
+        // the ranges come from slices, which are always inside their buffer
         assert!(range.end >= range.start);
         assert!(range.end <= self.size);
-        assert!(dest_offset + range.end - range.start <= target.size);
+        if dest_offset + range.end - range.start > target.size {
+            return Err(CopyError::TargetTooSmall);
+        }
+        let index_buffer = |alloc: &Alloc| alloc.ty == BufferType::ElementArrayBuffer;
+        if is_webgl() && index_buffer(self) != index_buffer(target) {
+            return Err(CopyError::IndexBufferMismatch);
+        }
+        // the copied indices hold the restart index if the source does, when they have the same
+        // size; otherwise they may form one
+        if target.index_size.get() != 0 {
+            let same_size = self.index_size.get() == target.index_size.get();
+            let holds = self.holds_restart_index.get() || !same_size;
+            target
+                .holds_restart_index
+                .set(target.holds_restart_index.get() || holds);
+        }
 
         let mut ctxt = self.context.make_current();
+
+        // shader writes to either buffer must be done before the copy, and the buffers must be
+        // out of mappings and transform feedback
+        for alloc in [self, target] {
+            alloc.barrier_for_buffer_update(&mut ctxt);
+            alloc.assert_unmapped(&mut ctxt);
+            alloc.assert_not_transform_feedback(&mut ctxt);
+        }
 
         unsafe {
             copy_buffer(
@@ -1214,6 +1531,8 @@ impl<'a, D: ?Sized> Drop for MappingImpl<'a, D> {
             } => unsafe {
                 let size_bytes = mem::size_of_val(&*data);
                 if needs_flushing && size_bytes != 0 {
+                    let bytes = std::slice::from_raw_parts(data as *const u8, size_bytes);
+                    buffer.note_write(offset_bytes, bytes);
                     let mut ctxt = buffer.context.make_current();
                     buffer.assert_not_transform_feedback(&mut ctxt);
                     buffer.barrier_for_buffer_update(&mut ctxt);
@@ -1366,6 +1685,11 @@ where
         assert!(mem::size_of_val(data) == size);
     }
 
+    // the objects of a lost context are gone, whether the browser creates them or not
+    if ctxt.objects_lost() {
+        return Err(BufferCreationError::ContextLost);
+    }
+
     // creating the id of the buffer
     let id =
         if ctxt.version >= &Version(Api::Gl, 4, 5) || ctxt.extensions.gl_arb_direct_state_access {
@@ -1373,7 +1697,7 @@ where
         } else {
             ctxt.glow.create_buffer()
         }
-        .expect("glGenBuffers failed");
+        .map_err(|_| BufferCreationError::ContextLost)?;
 
     // raw pointer to data
     let data_ptr = if let Some(data) = data {
@@ -1434,16 +1758,30 @@ where
     // whether the buffer was created with `glBufferStorage`
     let created_with_buffer_storage: bool;
 
-    if ctxt.version >= &Version(Api::Gl, 4, 5) || ctxt.extensions.gl_arb_direct_state_access {
+    // immutable buffers are only mapped through their pointers (persistently or through a
+    // temporary buffer), so they are only made where the pointers are aligned for any content:
+    // desktop OpenGL 4.2 or `GL_ARB_map_buffer_alignment`
+    let mapping_aligned = ctxt.version.0 != Api::Gl
+        || ctxt.version >= &Version(Api::Gl, 4, 2)
+        || ctxt.extensions.gl_arb_map_buffer_alignment;
+
+    // `glNamedBufferStorage` of direct state access also needs buffer storage
+    if mapping_aligned
+        && (ctxt.version >= &Version(Api::Gl, 4, 5)
+            || (ctxt.extensions.gl_arb_direct_state_access
+                && (ctxt.version >= &Version(Api::Gl, 4, 4)
+                    || ctxt.extensions.gl_arb_buffer_storage)))
+    {
         ctxt.glow
             .named_buffer_storage(id, size as i32, data_bytes, immutable_storage_flags);
         let bind = bind_buffer(&mut ctxt, Some(id), ty);
         obtained_size = ctxt.glow.get_buffer_parameter_i32(bind, glow::BUFFER_SIZE);
         immutable = could_be_immutable;
         created_with_buffer_storage = true;
-    } else if ctxt.version >= &Version(Api::Gl, 4, 4)
-        || ctxt.extensions.gl_arb_buffer_storage
-        || ctxt.extensions.gl_ext_buffer_storage
+    } else if mapping_aligned
+        && (ctxt.version >= &Version(Api::Gl, 4, 4)
+            || ctxt.extensions.gl_arb_buffer_storage
+            || ctxt.extensions.gl_ext_buffer_storage)
     {
         // glow falls back to glBufferStorageEXT when the core function isn't loaded
         let bind = bind_buffer(&mut ctxt, Some(id), ty);
@@ -1486,9 +1824,11 @@ where
                     | glow::MAP_FLUSH_EXPLICIT_BIT,
             ) as *mut raw::c_void;
 
+            // the driver couldn't map the whole buffer, usually for lack of address space
             if ptr.is_null() {
-                let error = crate::get_gl_error(ctxt);
-                panic!("glMapBufferRange returned null (error: {:?})", error);
+                crate::get_gl_error(ctxt);
+                ctxt.glow.delete_buffer(id);
+                return Err(BufferCreationError::OutOfMemory);
             }
 
             Some(ptr)
@@ -1520,16 +1860,13 @@ fn is_buffer_type_supported(ctxt: &mut CommandContext<'_>, ty: BufferType) -> bo
         | BufferType::CopyReadBuffer
         | BufferType::CopyWriteBuffer => true,
 
+        // core in OpenGL 4.0 and OpenGL ES 3.1, which draw one command; drawing several with one
+        // call needs multidraw, which the draw checks
         BufferType::DrawIndirectBuffer => {
-            // TODO: draw indirect buffers are actually supported in OpenGL 4.0 or
-            //       with GL_ARB_draw_indirect, but restricting to multidraw is more convenient
-            //       for index/multidraw.rs
-            ctxt.version >= &Version(Api::Gl, 4, 3)
-                || ctxt.extensions.gl_arb_multi_draw_indirect
-                || ctxt.extensions.gl_ext_multi_draw_indirect
+            ctxt.version.0 == Api::Gl || ctxt.version >= &Version(Api::GlEs, 3, 1)
         }
 
-        #[cfg(feature = "gl46")]
+        #[cfg(any(safegl_gl43, safegl_gles31))]
         BufferType::DispatchIndirectBuffer => {
             ctxt.version >= &Version(Api::Gl, 4, 3)
                 || ctxt.version >= &Version(Api::GlEs, 3, 1)
@@ -1542,14 +1879,19 @@ fn is_buffer_type_supported(ctxt: &mut CommandContext<'_>, ty: BufferType) -> bo
                 || ctxt.extensions.gl_oes_texture_buffer
         }
 
-        #[cfg(feature = "gl46")]
+        #[cfg(safegl_gl44)]
         BufferType::QueryBuffer => {
             ctxt.version >= &Version(Api::Gl, 4, 4)
                 || ctxt.extensions.gl_arb_query_buffer_object
                 || ctxt.extensions.gl_amd_query_buffer_object
         }
 
-        #[cfg(feature = "gl46")]
+        #[cfg(safegl_gl46)]
+        BufferType::ParameterBuffer => {
+            ctxt.version >= &Version(Api::Gl, 4, 6) || ctxt.extensions.gl_arb_indirect_parameters
+        }
+
+        #[cfg(any(safegl_gl43, safegl_gles31))]
         BufferType::ShaderStorageBuffer => {
             ctxt.version >= &Version(Api::Gl, 4, 3)
                 || ctxt.version >= &Version(Api::GlEs, 3, 1)
@@ -1560,7 +1902,7 @@ fn is_buffer_type_supported(ctxt: &mut CommandContext<'_>, ty: BufferType) -> bo
         // core in OpenGL 3.0 and OpenGL ES 3.0
         BufferType::TransformFeedbackBuffer => true,
 
-        #[cfg(feature = "gl46")]
+        #[cfg(any(safegl_gl42, safegl_gles31))]
         BufferType::AtomicCounterBuffer => {
             ctxt.version >= &Version(Api::Gl, 4, 2)
                 || ctxt.version >= &Version(Api::GlEs, 3, 1)
@@ -1580,7 +1922,7 @@ fn is_buffer_type_supported(ctxt: &mut CommandContext<'_>, ty: BufferType) -> bo
 /// them, and forgets the cached indexed bindings, which SafeGL sets before each use.
 pub(crate) unsafe fn restore_bindings(ctxt: &mut CommandContext<'_>) {
     let state = &ctxt.state;
-    #[cfg_attr(not(feature = "gl46"), allow(unused_mut))]
+    #[allow(unused_mut)]
     let mut bindings = vec![
         (BufferType::ArrayBuffer, state.array_buffer_binding),
         (BufferType::PixelPackBuffer, state.pixel_pack_buffer_binding),
@@ -1601,22 +1943,26 @@ pub(crate) unsafe fn restore_bindings(ctxt: &mut CommandContext<'_>) {
             state.transform_feedback_buffer_binding,
         ),
     ];
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     bindings.extend([
         (
             BufferType::DispatchIndirectBuffer,
             state.dispatch_indirect_buffer_binding,
-        ),
-        (BufferType::QueryBuffer, state.query_buffer_binding),
-        (
-            BufferType::AtomicCounterBuffer,
-            state.atomic_counter_buffer_binding,
         ),
         (
             BufferType::ShaderStorageBuffer,
             state.shader_storage_buffer_binding,
         ),
     ]);
+    #[cfg(any(safegl_gl42, safegl_gles31))]
+    bindings.push((
+        BufferType::AtomicCounterBuffer,
+        state.atomic_counter_buffer_binding,
+    ));
+    #[cfg(safegl_gl44)]
+    bindings.push((BufferType::QueryBuffer, state.query_buffer_binding));
+    #[cfg(safegl_gl46)]
+    bindings.push((BufferType::ParameterBuffer, state.parameter_buffer_binding));
 
     for (ty, buffer) in bindings {
         if is_buffer_type_supported(ctxt, ty) {
@@ -1659,7 +2005,7 @@ unsafe fn bind_buffer(
     check!(ctxt, id, ty, UniformBuffer, uniform_buffer_binding);
     check!(ctxt, id, ty, CopyReadBuffer, copy_read_buffer_binding);
     check!(ctxt, id, ty, CopyWriteBuffer, copy_write_buffer_binding);
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     check!(
         ctxt,
         id,
@@ -1674,10 +2020,12 @@ unsafe fn bind_buffer(
         DrawIndirectBuffer,
         draw_indirect_buffer_binding
     );
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     check!(ctxt, id, ty, QueryBuffer, query_buffer_binding);
+    #[cfg(safegl_gl46)]
+    check!(ctxt, id, ty, ParameterBuffer, parameter_buffer_binding);
     check!(ctxt, id, ty, TextureBuffer, texture_buffer_binding);
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl42, safegl_gles31))]
     check!(
         ctxt,
         id,
@@ -1685,7 +2033,7 @@ unsafe fn bind_buffer(
         AtomicCounterBuffer,
         atomic_counter_buffer_binding
     );
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     check!(
         ctxt,
         id,
@@ -1798,7 +2146,7 @@ unsafe fn indexed_bind_buffer(
         transform_feedback_buffer_binding,
         max_indexed_transform_feedback_buffer
     );
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl42, safegl_gles31))]
     check!(
         ctxt,
         id,
@@ -1809,7 +2157,7 @@ unsafe fn indexed_bind_buffer(
         atomic_counter_buffer_binding,
         max_indexed_atomic_counter_buffer
     );
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     check!(
         ctxt,
         id,
@@ -1937,6 +2285,10 @@ unsafe fn destroy_buffer(ctxt: &mut CommandContext<'_>, id: glow::Buffer) {
         ctxt.state.query_buffer_binding = None;
     }
 
+    if ctxt.state.parameter_buffer_binding == Some(id) {
+        ctxt.state.parameter_buffer_binding = None;
+    }
+
     if ctxt.state.texture_buffer_binding == Some(id) {
         ctxt.state.texture_buffer_binding = None;
     }
@@ -1982,7 +2334,9 @@ unsafe fn destroy_buffer(ctxt: &mut CommandContext<'_>, id: glow::Buffer) {
         }
     }
 
-    ctxt.glow.delete_buffer(id);
+    if !ctxt.objects_lost() {
+        ctxt.glow.delete_buffer(id);
+    }
 }
 
 /// Flushes a range of a mapped buffer.

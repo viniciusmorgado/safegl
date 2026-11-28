@@ -18,13 +18,20 @@ pub enum SamplerWrapFunction {
     /// Use texture border.
     ///
     /// Requires OpenGL ES 3.2 or `GL_EXT_texture_border_clamp` on OpenGL ES, and isn't
-    /// available on WebGL. Falls back to `Clamp` where unsupported.
+    /// available on WebGL. Sampling with it where it's unsupported is an error
+    /// (`SamplerNotSupportedError::WrapFunction`).
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
     BorderClamp,
 
     /// Same as Mirror, but only for one repetition,
     ///
-    /// Requires `GL_EXT_texture_mirror_clamp_to_edge` on OpenGL ES, and isn't available on
-    /// WebGL. Falls back to `Clamp` where unsupported.
+    /// Requires OpenGL 4.4, `GL_ARB_texture_mirror_clamp_to_edge` or, on OpenGL ES,
+    /// `GL_EXT_texture_mirror_clamp_to_edge` (`EXT_texture_mirror_clamp_to_edge` on WebGL).
+    /// Sampling with it where it's unsupported is an
+    /// error (`SamplerNotSupportedError::WrapFunction`).
+    #[cfg(any(safegl_gl44, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl44, safegl_webgl))))]
     MirrorClamp,
 }
 
@@ -35,7 +42,9 @@ impl ToGlEnum for SamplerWrapFunction {
             SamplerWrapFunction::Repeat => gl::REPEAT,
             SamplerWrapFunction::Mirror => gl::MIRRORED_REPEAT,
             SamplerWrapFunction::Clamp => gl::CLAMP_TO_EDGE,
+            #[cfg(any(safegl_desktop, safegl_gles32))]
             SamplerWrapFunction::BorderClamp => gl::CLAMP_TO_BORDER,
+            #[cfg(any(safegl_gl44, safegl_webgl))]
             SamplerWrapFunction::MirrorClamp => gl::MIRROR_CLAMP_TO_EDGE,
         }
     }
@@ -183,15 +192,56 @@ impl<'t, T: 't> Sampler<'t, T> {
         self
     }
 
+    /// Reads the texels of sRGB textures as they are stored, without converting them to linear
+    /// colors, if `decode` is false. See `SamplerBehavior::srgb_decode`.
+    pub fn srgb_decode(mut self, decode: bool) -> Sampler<'t, T> {
+        self.1.srgb_decode = decode;
+        self
+    }
+
     /// Changes the magnifying filter of the sampler.
     pub fn anisotropy(mut self, level: u16) -> Sampler<'t, T> {
         self.1.max_anisotropy = level;
         self
     }
 
+    /// Sets the lowest and the highest level of detail that the sampler uses. See
+    /// `LevelOfDetail`.
+    pub fn lod_range(mut self, min: f32, max: f32) -> Sampler<'t, T> {
+        self.1.level_of_detail.min = min;
+        self.1.level_of_detail.max = max;
+        self
+    }
+
+    /// Sets the bias added to the level of detail. See `LevelOfDetail::bias`.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+    pub fn lod_bias(mut self, bias: f32) -> Sampler<'t, T> {
+        self.1.level_of_detail.bias = bias;
+        self
+    }
+
     /// Sets the color returned outside the texture with `SamplerWrapFunction::BorderClamp`,
     /// which is often white for shadow maps.
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
     pub fn border_color(mut self, color: [f32; 4]) -> Sampler<'t, T> {
+        self.1.border_color = Some(color.into());
+        self
+    }
+
+    /// Sets the border color of a signed integer texture. See `border_color`.
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
+    pub fn border_color_int(mut self, color: [i32; 4]) -> Sampler<'t, T> {
+        self.1.border_color = Some(color.into());
+        self
+    }
+
+    /// Sets the border color of an unsigned integer or stencil texture. See `border_color`.
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
+    pub fn border_color_uint(mut self, color: [u32; 4]) -> Sampler<'t, T> {
         self.1.border_color = Some(color.into());
         self
     }
@@ -199,22 +249,109 @@ impl<'t, T: 't> Sampler<'t, T> {
 
 /// The color that a sampler returns outside the texture with `SamplerWrapFunction::BorderClamp`.
 ///
+/// A border color of floats is for float, normalized, depth and sRGB textures; the border color
+/// of an integer texture is made of integers of the same signedness, and that of a stencil
+/// texture of unsigned integers. Sampling a texture with a border color of another kind returns
+/// `DrawError::BorderColorMismatch`.
+///
 /// The components are stored as bits, so that `SamplerBehavior` can be hashed and compared.
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
-pub struct BorderColor([u32; 4]);
+#[cfg(any(safegl_desktop, safegl_gles32))]
+#[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
+pub struct BorderColor {
+    bits: [u32; 4],
+    kind: BorderColorKind,
+}
 
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+#[cfg(any(safegl_desktop, safegl_gles32))]
+enum BorderColorKind {
+    Float,
+    Int,
+    UnsignedInt,
+}
+
+/// The components of a `BorderColor`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg(any(safegl_desktop, safegl_gles32))]
+#[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
+pub enum BorderColorValue {
+    /// Floats, for float, normalized, depth and sRGB textures.
+    Float([f32; 4]),
+    /// Signed integers, for signed integer textures.
+    Int([i32; 4]),
+    /// Unsigned integers, for unsigned integer and stencil textures.
+    UnsignedInt([u32; 4]),
+}
+
+#[cfg(any(safegl_desktop, safegl_gles32))]
 impl BorderColor {
-    /// Returns the red, green, blue and alpha components.
+    /// Returns the red, green, blue and alpha components, converted to floats if they are
+    /// integers.
     #[inline]
     pub fn to_f32(self) -> [f32; 4] {
-        self.0.map(f32::from_bits)
+        match self.value() {
+            BorderColorValue::Float(color) => color,
+            BorderColorValue::Int(color) => color.map(|c| c as f32),
+            BorderColorValue::UnsignedInt(color) => color.map(|c| c as f32),
+        }
+    }
+
+    /// Returns the red, green, blue and alpha components.
+    #[inline]
+    pub fn value(self) -> BorderColorValue {
+        match self.kind {
+            BorderColorKind::Float => BorderColorValue::Float(self.bits.map(f32::from_bits)),
+            BorderColorKind::Int => BorderColorValue::Int(self.bits.map(|c| c as i32)),
+            BorderColorKind::UnsignedInt => BorderColorValue::UnsignedInt(self.bits),
+        }
+    }
+
+    /// Returns true if the border color can be used with `texture`, whose components are of the
+    /// same kind.
+    pub(crate) fn fits(self, texture: &crate::texture::TextureAny) -> bool {
+        use crate::texture::TextureKind;
+
+        let kind = match texture.kind() {
+            TextureKind::Integral => BorderColorKind::Int,
+            TextureKind::Unsigned | TextureKind::Stencil => BorderColorKind::UnsignedInt,
+            TextureKind::DepthStencil if texture.samples_stencil() => BorderColorKind::UnsignedInt,
+            _ => BorderColorKind::Float,
+        };
+        self.kind == kind
     }
 }
 
+#[cfg(any(safegl_desktop, safegl_gles32))]
 impl From<[f32; 4]> for BorderColor {
     #[inline]
     fn from(color: [f32; 4]) -> BorderColor {
-        BorderColor(color.map(f32::to_bits))
+        BorderColor {
+            bits: color.map(f32::to_bits),
+            kind: BorderColorKind::Float,
+        }
+    }
+}
+
+#[cfg(any(safegl_desktop, safegl_gles32))]
+impl From<[i32; 4]> for BorderColor {
+    #[inline]
+    fn from(color: [i32; 4]) -> BorderColor {
+        BorderColor {
+            bits: color.map(|c| c as u32),
+            kind: BorderColorKind::Int,
+        }
+    }
+}
+
+#[cfg(any(safegl_desktop, safegl_gles32))]
+impl From<[u32; 4]> for BorderColor {
+    #[inline]
+    fn from(color: [u32; 4]) -> BorderColor {
+        BorderColor {
+            bits: color,
+            kind: BorderColorKind::UnsignedInt,
+        }
     }
 }
 
@@ -228,14 +365,14 @@ impl<'t, T: 't> Clone for Sampler<'t, T> {
 
 /// Behavior of a sampler.
 ///
-/// The default behavior, used by `texture.sampled()`, wraps with `Mirror`, minifies with
-/// `LinearMipmapLinear`, magnifies with `Linear`, has no depth comparison, no anisotropic
-/// filtering and no border color. Integer textures are always sampled with the nearest filters.
+/// The default behavior, used by `texture.sampled()`, wraps with `Repeat`, like OpenGL and like
+/// textures used without a sampler, minifies with `LinearMipmapLinear`, magnifies with `Linear`,
+/// and has no depth comparison, no anisotropic filtering and no border color. Integer textures are
+/// always sampled with the nearest filters.
 ///
 /// A texture used as a uniform without a sampler (`uniform! { tex: &texture }`) keeps its own
 /// parameters instead, which repeat the texture and filter it linearly, or with the nearest
 /// filters for integer, depth and stencil textures.
-// TODO: GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_LOD_BIAS
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub struct SamplerBehavior {
     /// Functions to use for the X, Y, and Z coordinates.
@@ -258,16 +395,85 @@ pub struct SamplerBehavior {
     ///
     /// ## Compatibility
     ///
-    /// This parameter is always available. However it is ignored on hardware that does
-    /// not support anisotropic filtering.
+    /// Anisotropic filtering requires OpenGL 4.6, `GL_ARB_texture_filter_anisotropic` or
+    /// `GL_EXT_texture_filter_anisotropic`: a value above 1 without them is an error
+    /// (`SamplerNotSupportedError::Anisotropy`).
     ///
-    /// If you set the value to a value higher than what the hardware supports, it will
-    /// be clamped.
+    /// A value higher than what the hardware supports is clamped to its maximum
+    /// (`Capabilities::max_texture_max_anisotropy`).
     pub max_anisotropy: u16,
 
     /// The color returned outside the texture with `SamplerWrapFunction::BorderClamp`. `None`
-    /// keeps OpenGL's default, transparent black. Ignored where `BorderClamp` isn't supported.
+    /// keeps OpenGL's default, transparent black. A color where `BorderClamp` isn't supported
+    /// is an error (`SamplerNotSupportedError::WrapFunction`).
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
     pub border_color: Option<BorderColor>,
+
+    /// The levels of detail that the sampler can use, and the bias added to the level it
+    /// computes. Default value is every level and no bias.
+    pub level_of_detail: LevelOfDetail,
+
+    /// If false, the texels of sRGB textures are read as they are stored, without being
+    /// converted to linear colors (`GL_TEXTURE_SRGB_DECODE_EXT`), as if the texture had the
+    /// linear format of the same size. Default value is true. Not decoding needs
+    /// `GL_EXT_texture_sRGB_decode`, or returns `SamplerNotSupportedError::SrgbDecode`.
+    pub srgb_decode: bool,
+}
+
+/// The levels of detail of a sampler (`GL_TEXTURE_MIN_LOD`, `GL_TEXTURE_MAX_LOD` and
+/// `GL_TEXTURE_LOD_BIAS`).
+///
+/// The level of detail is the mipmap level that sampling reads, in fractions of levels relative
+/// to the base level of the texture. It is clamped to `min..=max` after the bias is added.
+#[derive(Debug, Clone, Copy)]
+pub struct LevelOfDetail {
+    /// The lowest level of detail, `-1000.0` by default.
+    pub min: f32,
+    /// The highest level of detail, `1000.0` by default.
+    pub max: f32,
+    /// The bias added to the level of detail that the GPU computes, `0.0` by default. Positive
+    /// values sample smaller levels, which blurs; negative ones sharpen. It is clamped to
+    /// `Limits::max_texture_lod_bias`. Shaders can add their own bias on every API.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+    pub bias: f32,
+}
+
+impl LevelOfDetail {
+    fn bits(&self) -> [u32; 3] {
+        #[cfg(safegl_desktop)]
+        let bias = self.bias;
+        #[cfg(not(safegl_desktop))]
+        let bias = 0.0f32;
+        [self.min.to_bits(), self.max.to_bits(), bias.to_bits()]
+    }
+}
+
+impl Default for LevelOfDetail {
+    fn default() -> LevelOfDetail {
+        LevelOfDetail {
+            min: -1000.0,
+            max: 1000.0,
+            #[cfg(safegl_desktop)]
+            bias: 0.0,
+        }
+    }
+}
+
+// compared bit by bit, so that `SamplerBehavior` can be hashed and compared
+impl PartialEq for LevelOfDetail {
+    fn eq(&self, other: &LevelOfDetail) -> bool {
+        self.bits() == other.bits()
+    }
+}
+
+impl Eq for LevelOfDetail {}
+
+impl std::hash::Hash for LevelOfDetail {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.bits().hash(state);
+    }
 }
 
 impl Default for SamplerBehavior {
@@ -275,15 +481,54 @@ impl Default for SamplerBehavior {
     fn default() -> SamplerBehavior {
         SamplerBehavior {
             wrap_function: (
-                SamplerWrapFunction::Mirror,
-                SamplerWrapFunction::Mirror,
-                SamplerWrapFunction::Mirror,
+                SamplerWrapFunction::Repeat,
+                SamplerWrapFunction::Repeat,
+                SamplerWrapFunction::Repeat,
             ),
             minify_filter: MinifySamplerFilter::LinearMipmapLinear,
             magnify_filter: MagnifySamplerFilter::Linear,
             depth_texture_comparison: None,
             max_anisotropy: 1,
+            #[cfg(any(safegl_desktop, safegl_gles32))]
             border_color: None,
+            level_of_detail: Default::default(),
+            srgb_decode: true,
         }
     }
 }
+
+/// A sampler that the backend can't sample with, instead of a sampler that silently samples
+/// differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SamplerNotSupportedError {
+    /// A wrap function that the backend doesn't have, or a border color where `BorderClamp`
+    /// isn't supported. See the requirements of each `SamplerWrapFunction`.
+    WrapFunction(SamplerWrapFunction),
+
+    /// Anisotropic filtering (`max_anisotropy` above 1) without OpenGL 4.6,
+    /// `GL_ARB_texture_filter_anisotropic` or `GL_EXT_texture_filter_anisotropic`.
+    Anisotropy,
+
+    /// Reading sRGB textures without decoding them (`srgb_decode` false) without
+    /// `GL_EXT_texture_sRGB_decode`.
+    SrgbDecode,
+}
+
+impl std::fmt::Display for SamplerNotSupportedError {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SamplerNotSupportedError::WrapFunction(function) => {
+                write!(fmt, "The wrap function {:?} is not supported by the backend", function)
+            }
+            SamplerNotSupportedError::Anisotropy => {
+                fmt.write_str("Anisotropic filtering is not supported by the backend")
+            }
+            SamplerNotSupportedError::SrgbDecode => fmt.write_str(
+                "Reading sRGB textures without decoding is not supported by the backend",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SamplerNotSupportedError {}

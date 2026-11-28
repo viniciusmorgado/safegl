@@ -1,4 +1,6 @@
+use crate::context::limits::{self, Limits};
 use crate::context::ExtensionsList;
+use crate::context::webgl::WebGl;
 use crate::version::is_webgl;
 use crate::version::Api;
 use crate::version::Version;
@@ -16,19 +18,11 @@ use crate::ToGlEnum;
 use crate::image_format::TextureFormat;
 use crate::CapabilitiesSource;
 
-/// Describes the OpenGL context profile.
-#[derive(Debug, Copy, Clone)]
-pub enum Profile {
-    /// The context uses only future-compatible functions and definitions.
-    Core,
-    /// The context includes all immediate mode functions and definitions.
-    Compatibility,
-}
-
 /// Represents the capabilities of the context.
 ///
 /// Contrary to the state, these values never change.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Capabilities {
     /// List of versions of GLSL that are supported by the compiler.
     ///
@@ -46,11 +40,6 @@ pub struct Capabilities {
     /// configuration of a hardware platform.
     pub renderer: String,
 
-    /// The OpenGL context profile if available.
-    ///
-    /// The context profile is available from OpenGL 3.2 onwards. `None` if not supported.
-    pub profile: Option<Profile>,
-
     /// The context is in debug mode, which may have additional error and performance issue
     /// reporting functionality.
     pub debug: bool,
@@ -62,14 +51,33 @@ pub struct Capabilities {
     /// True if out-of-bound access on the GPU side can't result in crashes.
     pub robustness: bool,
 
-    /// True if it is possible for the OpenGL context to be lost.
-    pub can_lose_context: bool,
+    /// True if the out-of-bounds accesses of shaders and draws to buffers are well defined: they
+    /// read values within the buffer or zeros, and their writes are discarded or stay within
+    /// the buffer. A robust context (`robustness`) has it with OpenGL 4.3, OpenGL ES 3.2,
+    /// `GL_ARB_robust_buffer_access_behavior` or `GL_KHR_robust_buffer_access_behavior`.
+    pub robust_buffer_access: bool,
+
+    /// What the context does when the GPU is reset (`GL_RESET_NOTIFICATION_STRATEGY`):
+    /// `LoseContextOnReset` means that the context can be lost.
+    pub reset_notification: ResetNotificationStrategy,
+
+    /// True if the context was created without error checking (`GL_CONTEXT_FLAG_NO_ERROR_BIT`,
+    /// OpenGL 4.6 or `GL_KHR_no_error`): OpenGL errors are undefined behavior instead of being
+    /// reported, and `glGetError` returns no error.
+    #[cfg(safegl_gl46)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl46)))]
+    pub no_error: bool,
 
     /// What happens when you change the current OpenGL context.
     pub release_behavior: ReleaseBehavior,
 
     /// Whether the context supports left and right buffers.
     pub stereo: bool,
+
+    /// The color buffer of the default framebuffer that is shown, which `read_front_buffer`
+    /// reads: `GL_FRONT_LEFT`, `GL_BACK_LEFT` for the surfaces without front buffer like the
+    /// pbuffers of EGL, and `GL_BACK` on OpenGL ES.
+    pub(crate) front_buffer: gl::types::GLenum,
 
     /// True if the default framebuffer is in sRGB.
     pub srgb: bool,
@@ -93,9 +101,10 @@ pub struct Capabilities {
     /// `glActiveTexture` must be between `GL_TEXTURE0` and `GL_TEXTURE0` + this value - 1.
     pub max_combined_texture_image_units: gl::types::GLint,
 
-    /// Maximum value for `GL_TEXTURE_MAX_ANISOTROPY_EXT​`.
+    /// Maximum value of the anisotropy of samplers (`GL_MAX_TEXTURE_MAX_ANISOTROPY`).
     ///
-    /// `None` if the extension is not supported by the hardware.
+    /// `None` without OpenGL 4.6, `GL_ARB_texture_filter_anisotropic` or
+    /// `GL_EXT_texture_filter_anisotropic`.
     pub max_texture_max_anisotropy: Option<gl::types::GLfloat>,
 
     /// Maximum size of a texture (i.e. GL_MAX_TEXTURE_SIZE)
@@ -134,6 +143,12 @@ pub struct Capabilities {
     /// Number of available buffer bind points for `GL_UNIFORM_BUFFER`.
     pub max_indexed_uniform_buffer: gl::types::GLint,
 
+    /// Alignment in bytes of the offsets of buffer ranges bound to `GL_UNIFORM_BUFFER`.
+    pub uniform_buffer_offset_alignment: usize,
+
+    /// Alignment in bytes of the offsets of buffer ranges bound to `GL_SHADER_STORAGE_BUFFER`.
+    pub shader_storage_buffer_offset_alignment: usize,
+
     /// Number of work groups for compute shaders.
     pub max_compute_work_group_count: (gl::types::GLint, gl::types::GLint, gl::types::GLint),
 
@@ -151,13 +166,69 @@ pub struct Capabilities {
 
     /// Maximum samples of an empty framebuffer. `None` if not supported.
     pub max_framebuffer_samples: Option<gl::types::GLint>,
+
+    /// Number of vertex buffer binding points of `glBindVertexBuffer`. `None` if separate vertex
+    /// formats and bindings (OpenGL 4.3, OpenGL ES 3.1 or `GL_ARB_vertex_attrib_binding`) are
+    /// not supported.
+    pub max_vertex_attrib_bindings: Option<gl::types::GLint>,
+
+    /// Maximum offset of an attribute in a vertex given to `glVertexAttribFormat`. `None` if
+    /// separate vertex formats and bindings are not supported.
+    pub max_vertex_attrib_relative_offset: Option<gl::types::GLint>,
+
+    /// Maximum stride of the vertices of a buffer. `None` if the backend doesn't give it, which
+    /// it does from OpenGL 4.4 and OpenGL ES 3.1.
+    pub max_vertex_attrib_stride: Option<gl::types::GLint>,
+
+    /// The other limits of the implementation.
+    pub limits: Limits,
+
+    /// The SPIR-V extensions that the SPIR-V modules of programs can use
+    /// (`GL_SPIR_V_EXTENSIONS`), from OpenGL 4.6 or `GL_ARB_spirv_extensions`; empty without
+    /// them.
+    #[cfg(safegl_gl46)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl46)))]
+    pub spirv_extensions: Vec<String>,
 }
 
 /// Information about an internal format.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct FormatInfos {
-    /// Possible values for multisampling. `None` if unknown.
+    /// Possible values for multisampling: of render buffers, or of 2D multisample textures.
+    /// `None` if unknown.
     pub multisamples: Option<Vec<gl::types::GLint>>,
+
+    /// Possible values for multisampling of 2D multisample array textures. `None` for render
+    /// buffers, and if unknown.
+    pub array_multisamples: Option<Vec<gl::types::GLint>>,
+}
+
+/// What a context does when the GPU is reset (`GL_RESET_NOTIFICATION_STRATEGY`), which a context
+/// is created with.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ResetNotificationStrategy {
+    /// The context isn't told about resets and isn't lost by them (`GL_NO_RESET_NOTIFICATION`).
+    /// This is the strategy of contexts created without robustness.
+    NoResetNotification,
+
+    /// The context is lost when the GPU is reset (`GL_LOSE_CONTEXT_ON_RESET`):
+    /// `Context::is_context_lost` tells it, and the context must be created again.
+    LoseContextOnReset,
+}
+
+/// How a GPU reset that lost the context involved it, from `glGetGraphicsResetStatus`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GraphicsResetStatus {
+    /// The commands of this context caused the reset (`GL_GUILTY_CONTEXT_RESET`).
+    Guilty,
+
+    /// Another context caused the reset (`GL_INNOCENT_CONTEXT_RESET`).
+    Innocent,
+
+    /// The cause is unknown (`GL_UNKNOWN_CONTEXT_RESET`), or the backend told that the context
+    /// was lost without a reset status, as WebGL and window systems do.
+    Unknown,
 }
 
 /// Defines what happens when you change the current context.
@@ -172,7 +243,8 @@ pub enum ReleaseBehavior {
 
 /// Loads the capabilities.
 ///
-/// *Safety*: the OpenGL context corresponding to `gl` must be current in the thread.
+/// *Safety*: the OpenGL context corresponding to `gl` must be current in the thread, and `extra`
+/// must be loaded from it.
 ///
 /// ## Panic
 ///
@@ -181,11 +253,14 @@ pub enum ReleaseBehavior {
 ///
 pub unsafe fn get_capabilities(
     gl: &glow::Context,
+    extra: &gl::Extra,
+    webgl: &WebGl,
     version: &Version,
     extensions: &ExtensionsList,
 ) -> Capabilities {
-    // GL_CONTEXT_FLAGS are only available from GL 3.0 onwards
-    let (debug, forward_compatible) = if version >= &Version(Api::Gl, 3, 0) {
+    // OpenGL ES has `GL_CONTEXT_FLAGS` from version 3.2, without the forward-compatible flag
+    let (debug, forward_compatible) =
+        if version.0 == Api::Gl || version >= &Version(Api::GlEs, 3, 2) {
         let val = gl.get_parameter_i32(glow::CONTEXT_FLAGS) as gl::types::GLenum;
         (
             (val & glow::CONTEXT_FLAG_DEBUG_BIT) != 0,
@@ -195,127 +270,145 @@ pub unsafe fn get_capabilities(
         (false, false)
     };
 
-    // getting the value of `GL_RENDERER`
+    // getting the value of `GL_RENDERER`, and of `GL_VENDOR`; browsers give the real ones with
+    // `WEBGL_debug_renderer_info`
     let renderer = gl.get_parameter_string(glow::RENDERER);
+    let vendor = gl.get_parameter_string(glow::VENDOR);
+    #[cfg(safegl_browser)]
+    let (renderer, vendor) = if extensions.webgl_debug_renderer_info {
+        use crate::context::webgl::{UNMASKED_RENDERER_WEBGL, UNMASKED_VENDOR_WEBGL};
+        (
+            webgl.unmasked_string(UNMASKED_RENDERER_WEBGL).unwrap_or(renderer),
+            webgl.unmasked_string(UNMASKED_VENDOR_WEBGL).unwrap_or(vendor),
+        )
+    } else {
+        (renderer, vendor)
+    };
+
+    // separate vertex formats and bindings, which WebGL doesn't have
+    let vertex_attrib_binding = !is_webgl()
+        && (version >= &Version(Api::Gl, 4, 3)
+            || version >= &Version(Api::GlEs, 3, 1)
+            || extensions.gl_arb_vertex_attrib_binding);
+
+    // desktop OpenGL reports robust access in the context flags, with the extensions too;
+    // OpenGL ES below 3.2 has its own query
+    let robustness = if version >= &Version(Api::Gl, 4, 5)
+        || version >= &Version(Api::GlEs, 3, 2)
+        || (version.0 == Api::Gl && (extensions.gl_arb_robustness || extensions.gl_khr_robustness))
+    {
+        let val = gl.get_parameter_i32(glow::CONTEXT_FLAGS) as gl::types::GLenum;
+        (val & glow::CONTEXT_FLAG_ROBUST_ACCESS_BIT) != 0
+    } else if extensions.gl_khr_robustness || extensions.gl_ext_robustness {
+        gl.get_parameter_bool(gl::CONTEXT_ROBUST_ACCESS)
+    } else {
+        false
+    };
+
+    // the color buffer of the default framebuffer that is shown: the front one with double
+    // buffering, otherwise the one that it draws to, the back one for the pbuffers of EGL, which
+    // drivers may give a front left attachment that can't be read
+    let draw_framebuffer = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+    let front_buffer = match version.0 {
+        Api::Gl if draw_framebuffer == 0 && !gl.get_parameter_bool(glow::DOUBLEBUFFER) => {
+            match gl.get_parameter_i32(glow::DRAW_BUFFER) as gl::types::GLenum {
+                gl::BACK | gl::BACK_LEFT => gl::BACK_LEFT,
+                _ => gl::FRONT_LEFT,
+            }
+        }
+        Api::Gl => gl::FRONT_LEFT,
+        Api::GlEs => gl::BACK,
+    };
 
     Capabilities {
+        front_buffer,
         supported_glsl_versions: { get_supported_glsl(gl, version, extensions) },
 
         version: gl.get_parameter_string(glow::VERSION),
 
-        vendor: gl.get_parameter_string(glow::VENDOR),
-
-        profile: {
-            if version >= &Version(Api::Gl, 3, 2) {
-                let val = gl.get_parameter_i32(glow::CONTEXT_PROFILE_MASK) as gl::types::GLenum;
-                if (val & glow::CONTEXT_COMPATIBILITY_PROFILE_BIT) != 0 {
-                    Some(Profile::Compatibility)
-                } else if (val & glow::CONTEXT_CORE_PROFILE_BIT) != 0 {
-                    Some(Profile::Core)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        },
+        vendor,
 
         debug,
 
         forward_compatible,
 
-        robustness: if version >= &Version(Api::Gl, 4, 5)
-            || version >= &Version(Api::GlEs, 3, 2)
-            || (version >= &Version(Api::Gl, 3, 0) && extensions.gl_arb_robustness)
-        {
-            // TODO: there seems to be no way to query `GL_CONTEXT_FLAGS` before OpenGL 3.0, even
-            //       if `GL_ARB_robustness` is there
-            let val = gl.get_parameter_i32(glow::CONTEXT_FLAGS) as gl::types::GLenum;
-            (val & glow::CONTEXT_FLAG_ROBUST_ACCESS_BIT) != 0
-        } else if extensions.gl_khr_robustness || extensions.gl_ext_robustness {
-            gl.get_parameter_bool(gl::CONTEXT_ROBUST_ACCESS)
-        } else {
-            false
-        },
+        robustness,
 
-        can_lose_context: if version >= &Version(Api::Gl, 4, 5)
+        robust_buffer_access: robustness
+            && (version >= &Version(Api::Gl, 4, 3)
+                || version >= &Version(Api::GlEs, 3, 2)
+                || extensions.gl_arb_robust_buffer_access_behavior
+                || extensions.gl_khr_robust_buffer_access_behavior),
+
+        reset_notification: if version >= &Version(Api::Gl, 4, 5)
+            || version >= &Version(Api::GlEs, 3, 2)
             || extensions.gl_khr_robustness
             || extensions.gl_arb_robustness
             || extensions.gl_ext_robustness
         {
             let val = gl.get_parameter_i32(glow::RESET_NOTIFICATION_STRATEGY);
 
+            // AMD drivers return 0x31BE, which isn't an OpenGL value, and Adreno 430/506
+            // drivers return `GL_NO_ERROR`: any value other than `GL_LOSE_CONTEXT_ON_RESET` means
+            // that the context isn't lost
             match val as gl::types::GLenum {
-                gl::LOSE_CONTEXT_ON_RESET => true,
-                gl::NO_RESET_NOTIFICATION => false,
-
-                // WORK-AROUND: AMD drivers erroneously return this value, which doesn't even
-                //              correspond to any GLenum in the specs. We work around this bug
-                //              by interpreting it as `false`.
-                0x31BE => false,
-
-                // WORK-AROUND: Adreno 430/506 drivers return NO_ERROR.
-                gl::NO_ERROR => false,
-
-                _ => unreachable!(),
+                gl::LOSE_CONTEXT_ON_RESET => ResetNotificationStrategy::LoseContextOnReset,
+                _ => ResetNotificationStrategy::NoResetNotification,
             }
+        } else {
+            ResetNotificationStrategy::NoResetNotification
+        },
+
+        #[cfg(safegl_gl46)]
+        no_error: if version >= &Version(Api::Gl, 4, 6) || extensions.gl_khr_no_error {
+            // OpenGL ES has `GL_CONTEXT_FLAGS` from version 3.2
+            (version.0 == Api::Gl || version >= &Version(Api::GlEs, 3, 2))
+                && (gl.get_parameter_i32(glow::CONTEXT_FLAGS) as gl::types::GLenum
+                    & glow::CONTEXT_FLAG_NO_ERROR_BIT)
+                    != 0
         } else {
             false
         },
 
-        release_behavior: if extensions.gl_khr_context_flush_control {
+        // the behavior is core in OpenGL 4.5; a value that the specification doesn't have is
+        // taken as the default flush instead of trusted
+        release_behavior: if version >= &Version(Api::Gl, 4, 5)
+            || extensions.gl_khr_context_flush_control
+        {
             let val = gl.get_parameter_i32(glow::CONTEXT_RELEASE_BEHAVIOR);
 
             match val as gl::types::GLenum {
                 gl::NONE => ReleaseBehavior::None,
-                gl::CONTEXT_RELEASE_BEHAVIOR_FLUSH => ReleaseBehavior::Flush,
-                _ => unreachable!(),
+                _ => ReleaseBehavior::Flush,
             }
         } else {
             ReleaseBehavior::Flush
         },
 
-        stereo: {
-            if version >= &Version(Api::Gl, 1, 0) {
-                gl.get_parameter_bool(glow::STEREO)
-            } else {
-                false
-            }
-        },
+        // OpenGL ES has no stereo rendering
+        stereo: version.0 == Api::Gl && gl.get_parameter_bool(glow::STEREO),
 
         srgb: {
-            // `glGetFramebufferAttachmentParameteriv` incorrectly returns GL_INVALID_ENUM on some
-            // drivers, so we prefer using `glGetIntegerv` if possible.
-            if version >= &Version(Api::Gl, 3, 0) && !extensions.gl_ext_framebuffer_srgb {
-                let fb = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
-                let attachment = if fb == 0 {
-                    gl::FRONT_LEFT
-                } else {
-                    gl::COLOR_ATTACHMENT0
-                };
-                let value = gl.get_framebuffer_attachment_parameter_i32(
-                    glow::FRAMEBUFFER,
-                    attachment,
-                    glow::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING,
-                );
-                value as gl::types::GLenum == gl::SRGB
-            } else if extensions.gl_ext_framebuffer_srgb {
-                gl.get_parameter_bool(gl::FRAMEBUFFER_SRGB_CAPABLE_EXT)
-            } else {
-                false
-            }
+            // the default framebuffer names its color buffers by side on desktop OpenGL
+            let fb = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+            let attachment = match fb {
+                0 => front_buffer,
+                _ => gl::COLOR_ATTACHMENT0,
+            };
+            let value = gl.get_framebuffer_attachment_parameter_i32(
+                glow::FRAMEBUFFER,
+                attachment,
+                glow::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING,
+            );
+            value as gl::types::GLenum == gl::SRGB
         },
 
         depth_bits: {
             let value;
 
-            // `glGetFramebufferAttachmentParameteriv` incorrectly returns GL_INVALID_ENUM on some
-            // drivers, so we prefer using `glGetIntegerv` if possible.
-            //
-            // Also note that `gl_arb_es2_compatibility` may provide `GL_DEPTH_BITS` but os/x
-            // doesn't even though it provides this extension. I'm not sure whether this is a bug
-            // with OS/X or just the extension actually not providing it.
-            if version >= &Version(Api::Gl, 3, 0) && !extensions.gl_arb_compatibility {
+            // `GL_DEPTH_BITS` is removed from the core profile of desktop OpenGL, which queries
+            // the attachment instead
+            if version.0 == Api::Gl {
                 let fb = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
                 let attachment = if fb == 0 {
                     gl::DEPTH
@@ -350,13 +443,9 @@ pub unsafe fn get_capabilities(
         stencil_bits: {
             let value;
 
-            // `glGetFramebufferAttachmentParameteriv` incorrectly returns GL_INVALID_ENUM on some
-            // drivers, so we prefer using `glGetIntegerv` if possible.
-            //
-            // Also note that `gl_arb_es2_compatibility` may provide `GL_STENCIL_BITS` but os/x
-            // doesn't even though it provides this extension. I'm not sure whether this is a bug
-            // with OS/X or just the extension actually not providing it.
-            if version >= &Version(Api::Gl, 3, 0) && !extensions.gl_arb_compatibility {
+            // `GL_STENCIL_BITS` is removed from the core profile of desktop OpenGL, which queries
+            // the attachment instead
+            if version.0 == Api::Gl {
                 let fb = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
                 let attachment = if fb == 0 {
                     gl::STENCIL
@@ -388,8 +477,8 @@ pub unsafe fn get_capabilities(
             }
         },
 
-        internal_formats_textures: get_internal_formats(gl, version, extensions, false),
-        internal_formats_renderbuffers: get_internal_formats(gl, version, extensions, true),
+        internal_formats_textures: get_internal_formats(gl, webgl, version, extensions, false),
+        internal_formats_renderbuffers: get_internal_formats(gl, webgl, version, extensions, true),
 
         max_combined_texture_image_units: {
             let mut val = gl.get_parameter_i32(glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS);
@@ -403,10 +492,14 @@ pub unsafe fn get_capabilities(
             val
         },
 
-        max_texture_max_anisotropy: if !extensions.gl_ext_texture_filter_anisotropic {
-            None
-        } else {
+        // core in OpenGL 4.6, with the same values as the extensions
+        max_texture_max_anisotropy: if version >= &Version(Api::Gl, 4, 6)
+            || extensions.gl_arb_texture_filter_anisotropic
+            || extensions.gl_ext_texture_filter_anisotropic
+        {
             Some(gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT))
+        } else {
+            None
         },
 
         max_texture_size: gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE),
@@ -418,9 +511,9 @@ pub unsafe fn get_capabilities(
         max_cube_map_texture_size: gl.get_parameter_i32(glow::MAX_CUBE_MAP_TEXTURE_SIZE),
 
         max_texture_buffer_size: {
-            if version >= &Version(Api::Gl, 3, 0)
-                || extensions.gl_arb_texture_buffer_object
-                || extensions.gl_ext_texture_buffer_object
+            // core in OpenGL 3.1 and OpenGL ES 3.2
+            if version.0 == Api::Gl
+                || version >= &Version(Api::GlEs, 3, 2)
                 || extensions.gl_oes_texture_buffer
                 || extensions.gl_ext_texture_buffer
             {
@@ -436,20 +529,13 @@ pub unsafe fn get_capabilities(
             (val[0], val[1])
         },
 
-        max_draw_buffers: {
-            if version >= &Version(Api::Gl, 2, 0)
-                || version >= &Version(Api::GlEs, 3, 0)
-                || extensions.gl_ati_draw_buffers
-                || extensions.gl_arb_draw_buffers
-            {
-                gl.get_parameter_i32(glow::MAX_DRAW_BUFFERS)
-            } else {
-                1
-            }
-        },
+        max_draw_buffers: gl.get_parameter_i32(glow::MAX_DRAW_BUFFERS),
 
-        max_patch_vertices: if version >= &Version(Api::Gl, 4, 0)
-            || extensions.gl_arb_tessellation_shader
+        // tessellation is core in OpenGL 4.0 and OpenGL ES 3.2
+        max_patch_vertices: if version.0 == Api::Gl
+            || version >= &Version(Api::GlEs, 3, 2)
+            || extensions.gl_ext_tessellation_shader
+            || extensions.gl_oes_tessellation_shader
         {
             Some(gl.get_parameter_i32(glow::MAX_PATCH_VERTICES))
         } else {
@@ -476,28 +562,26 @@ pub unsafe fn get_capabilities(
             }
         },
 
-        max_indexed_transform_feedback_buffer: {
-            if version >= &Version(Api::Gl, 4, 0) || extensions.gl_arb_transform_feedback3 {
-                gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_BUFFERS)
-            } else if version >= &Version(Api::Gl, 3, 0)
-                || version >= &Version(Api::GlEs, 3, 0)
-                || extensions.gl_ext_transform_feedback
-            {
-                // OpenGL ES binds one buffer per separate attribute
-                gl.get_parameter_i32(gl::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS_EXT)
-            } else {
-                0
-            }
+        max_indexed_transform_feedback_buffer: match version.0 {
+            Api::Gl => gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_BUFFERS),
+            // OpenGL ES binds one buffer per separate attribute
+            Api::GlEs => gl.get_parameter_i32(glow::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS),
         },
 
-        max_indexed_uniform_buffer: {
-            if version >= &Version(Api::Gl, 3, 1)
-                || version >= &Version(Api::GlEs, 3, 0)
-                || extensions.gl_arb_uniform_buffer_object
+        max_indexed_uniform_buffer: gl.get_parameter_i32(glow::MAX_UNIFORM_BUFFER_BINDINGS),
+
+        uniform_buffer_offset_alignment: gl
+            .get_parameter_i32(glow::UNIFORM_BUFFER_OFFSET_ALIGNMENT)
+            .max(1) as usize,
+
+        shader_storage_buffer_offset_alignment: {
+            if version >= &Version(Api::Gl, 4, 3)
+                || version >= &Version(Api::GlEs, 3, 1)
+                || extensions.gl_arb_shader_storage_buffer_object
             {
-                gl.get_parameter_i32(glow::MAX_UNIFORM_BUFFER_BINDINGS)
+                gl.get_parameter_i32(glow::SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT).max(1) as usize
             } else {
-                0
+                1
             }
         },
 
@@ -513,21 +597,7 @@ pub unsafe fn get_capabilities(
             (0, 0, 0)
         },
 
-        max_color_attachments: {
-            if version >= &Version(Api::Gl, 3, 0)
-                || version >= &Version(Api::GlEs, 3, 0)
-                || extensions.gl_arb_framebuffer_object
-                || extensions.gl_ext_framebuffer_object
-                || extensions.gl_nv_fbo_color_attachments
-            {
-                gl.get_parameter_i32(glow::MAX_COLOR_ATTACHMENTS)
-            } else if version >= &Version(Api::GlEs, 2, 0) {
-                1
-            } else {
-                // SafeGL doesn't allow creating contexts that don't support FBOs
-                unreachable!()
-            }
-        },
+        max_color_attachments: gl.get_parameter_i32(glow::MAX_COLOR_ATTACHMENTS),
 
         max_framebuffer_width: {
             if version >= &Version(Api::Gl, 4, 3)
@@ -573,6 +643,40 @@ pub unsafe fn get_capabilities(
             }
         },
 
+        max_vertex_attrib_bindings: if vertex_attrib_binding {
+            Some(gl.get_parameter_i32(glow::MAX_VERTEX_ATTRIB_BINDINGS))
+        } else {
+            None
+        },
+
+        max_vertex_attrib_relative_offset: if vertex_attrib_binding {
+            Some(gl.get_parameter_i32(glow::MAX_VERTEX_ATTRIB_RELATIVE_OFFSET))
+        } else {
+            None
+        },
+
+        max_vertex_attrib_stride: if version >= &Version(Api::Gl, 4, 4)
+            || version >= &Version(Api::GlEs, 3, 1)
+        {
+            Some(gl.get_parameter_i32(glow::MAX_VERTEX_ATTRIB_STRIDE))
+        } else {
+            None
+        },
+
+        limits: limits::get_limits(gl, extra, version, extensions),
+
+        #[cfg(safegl_gl46)]
+        spirv_extensions: if version >= &Version(Api::Gl, 4, 6)
+            || (version.0 == Api::Gl && extensions.gl_arb_spirv_extensions)
+        {
+            let count = gl.get_parameter_i32(gl::NUM_SPIR_V_EXTENSIONS).max(0) as u32;
+            (0..count)
+                .map(|index| gl.get_parameter_indexed_string(gl::SPIR_V_EXTENSIONS, index))
+                .collect()
+        } else {
+            Vec::new()
+        },
+
         renderer,
     }
 }
@@ -604,7 +708,8 @@ pub unsafe fn get_supported_glsl(
 
     let mut result = Vec::with_capacity(8);
 
-    if version >= &Version(Api::GlEs, 2, 0)
+    // GLSL ES 1.00 is accepted by OpenGL 4.1 through `GL_ARB_ES2_compatibility`
+    if version.0 == Api::GlEs
         || version >= &Version(Api::Gl, 4, 1)
         || extensions.gl_arb_es2_compatibility
     {
@@ -629,31 +734,19 @@ pub unsafe fn get_supported_glsl(
         result.push(Version(Api::GlEs, 3, 2));
     }
 
-    if version >= &Version(Api::Gl, 2, 0) && version <= &Version(Api::Gl, 3, 0)
-        || extensions.gl_arb_compatibility
-    {
-        result.push(Version(Api::Gl, 1, 1));
-    }
-
-    if version >= &Version(Api::Gl, 2, 1) && version <= &Version(Api::Gl, 3, 0)
-        || extensions.gl_arb_compatibility
-    {
-        result.push(Version(Api::Gl, 1, 2));
-    }
-
-    if version == &Version(Api::Gl, 3, 0) || extensions.gl_arb_compatibility {
-        result.push(Version(Api::Gl, 1, 3));
-    }
-
-    if version >= &Version(Api::Gl, 3, 1) {
-        result.push(Version(Api::Gl, 1, 4));
-    }
-
-    if version >= &Version(Api::Gl, 3, 2) {
-        result.push(Version(Api::Gl, 1, 5));
-    }
-
-    for &(major, minor) in &[(3, 3), (4, 0), (4, 1), (4, 2), (4, 3), (4, 4), (4, 5)] {
+    // the core profile accepts GLSL 1.40 and above, but not GLSL 1.10 to 1.30
+    for &(major, minor) in &[
+        (1, 4),
+        (1, 5),
+        (3, 3),
+        (4, 0),
+        (4, 1),
+        (4, 2),
+        (4, 3),
+        (4, 4),
+        (4, 5),
+        (4, 6),
+    ] {
         if version >= &Version(Api::Gl, major, minor) {
             result.push(Version(Api::Gl, major, minor));
         }
@@ -665,6 +758,7 @@ pub unsafe fn get_supported_glsl(
 /// Returns all informations about all supported internal formats.
 pub fn get_internal_formats(
     gl: &glow::Context,
+    webgl: &WebGl,
     version: &Version,
     extensions: &ExtensionsList,
     renderbuffer: bool,
@@ -697,7 +791,7 @@ pub fn get_internal_formats(
                 return None;
             }
 
-            let infos = get_internal_format(gl, version, extensions, format, renderbuffer);
+            let infos = get_internal_format(gl, webgl, version, extensions, format, renderbuffer);
             Some((format, infos))
         })
         .collect()
@@ -706,6 +800,7 @@ pub fn get_internal_formats(
 /// Returns informations about a precise internal format.
 pub fn get_internal_format(
     gl: &glow::Context,
+    webgl: &WebGl,
     version: &Version,
     extensions: &ExtensionsList,
     format: TextureFormat,
@@ -728,47 +823,137 @@ pub fn get_internal_format(
         DummyCaps(version, extensions)
     };
 
-    unsafe {
-        let target = if renderbuffer {
-            glow::RENDERBUFFER
-        } else {
-            glow::TEXTURE_2D_MULTISAMPLE
-        };
-
-        // WebGL only accepts `SAMPLES`, not `NUM_SAMPLE_COUNTS`, so the list can't be sized
-        let samples = if format.is_renderable(&dummy)
-            && !is_webgl()
-            && ((version >= &Version(Api::GlEs, 3, 0) && renderbuffer)
-                || version >= &Version(Api::Gl, 4, 2)
-                || extensions.gl_arb_internalformat_query)
-        {
-            let mut num = [0];
-            gl.get_internal_format_i32_slice(
-                target,
-                format.to_glenum(),
-                glow::NUM_SAMPLE_COUNTS,
-                &mut num,
-            );
-            let num = num[0];
-
-            if num >= 1 {
-                let mut formats = vec![0; num as usize];
-                gl.get_internal_format_i32_slice(
-                    target,
-                    format.to_glenum(),
-                    glow::SAMPLES,
-                    &mut formats,
-                );
-                Some(formats)
-            } else {
-                Some(Vec::new())
-            }
-        } else {
-            None
-        };
-
-        FormatInfos {
-            multisamples: samples,
+    // the sample counts of a format for a target, which OpenGL 4.2 and
+    // `GL_ARB_internalformat_query` list for render buffers and multisample textures, and
+    // OpenGL ES for render buffers from 3.0, 2D multisample textures from 3.1 and arrays from 3.2;
+    // WebGL only accepts `SAMPLES`, and returns the whole list
+    let samples = |target: gl::types::GLenum, listed: bool| {
+        if !(listed && format.is_renderable(&dummy)) {
+            return None;
         }
+        let internal_format = format.to_glenum();
+        #[cfg(safegl_browser)]
+        {
+            let _ = (gl, target);
+            Some(webgl.render_buffer_samples(internal_format))
+        }
+        #[cfg(not(safegl_browser))]
+        unsafe {
+            let _ = webgl;
+            let mut num = [0];
+            let count = glow::NUM_SAMPLE_COUNTS;
+            gl.get_internal_format_i32_slice(target, internal_format, count, &mut num);
+            let mut formats = vec![0; num[0].max(0) as usize];
+            if !formats.is_empty() {
+                let samples = glow::SAMPLES;
+                gl.get_internal_format_i32_slice(target, internal_format, samples, &mut formats);
+            }
+            Some(formats)
+        }
+    };
+    let desktop = version >= &Version(Api::Gl, 4, 2) || extensions.gl_arb_internalformat_query;
+
+    if renderbuffer {
+        FormatInfos {
+            multisamples: samples(
+                glow::RENDERBUFFER,
+                desktop || version >= &Version(Api::GlEs, 3, 0),
+            ),
+            array_multisamples: None,
+        }
+    } else {
+        FormatInfos {
+            multisamples: samples(
+                glow::TEXTURE_2D_MULTISAMPLE,
+                desktop || version >= &Version(Api::GlEs, 3, 1),
+            ),
+            array_multisamples: samples(
+                glow::TEXTURE_2D_MULTISAMPLE_ARRAY,
+                desktop
+                    || version >= &Version(Api::GlEs, 3, 2)
+                    || (version >= &Version(Api::GlEs, 3, 1)
+                        && extensions.gl_oes_texture_storage_multisample_2d_array),
+            ),
+        }
+    }
+}
+
+/// Lowers the limits that SafeGL checks to the minimums that OpenGL ES 3.0, 3.1 or 3.2 requires,
+/// with `SAFEGL_CLAMP_LIMITS=es30`, `es31` or `es32`, so that tests run as on the devices that
+/// have no more. Only debug builds read it: from the environment of the program, or, in
+/// browsers, from the environment of the build.
+pub(crate) fn clamp_to_minimums(capabilities: &mut Capabilities) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let level = std::env::var("SAFEGL_CLAMP_LIMITS")
+        .ok()
+        .or_else(|| option_env!("SAFEGL_CLAMP_LIMITS").map(str::to_owned));
+    let minor = match level.as_deref() {
+        Some("es30") => 0,
+        Some("es31") => 1,
+        Some("es32") => 2,
+        _ => return,
+    };
+    // the minimum of each version, from 3.0 to 3.2
+    let at_most = |value: &mut gl::types::GLint, minimums: [gl::types::GLint; 3]| {
+        *value = (*value).min(minimums[minor]);
+    };
+    let optional = |value: &mut Option<gl::types::GLint>, minimums: [gl::types::GLint; 3]| {
+        if let Some(value) = value {
+            *value = (*value).min(minimums[minor]);
+        }
+    };
+
+    let c = capabilities;
+    at_most(&mut c.max_texture_size, [2048, 2048, 2048]);
+    at_most(&mut c.max_cube_map_texture_size, [2048, 2048, 2048]);
+    at_most(&mut c.max_array_texture_layers, [256, 256, 256]);
+    at_most(&mut c.max_viewport_dims.0, [2048, 2048, 2048]);
+    at_most(&mut c.max_viewport_dims.1, [2048, 2048, 2048]);
+    at_most(&mut c.max_draw_buffers, [4, 4, 4]);
+    at_most(&mut c.max_color_attachments, [4, 4, 4]);
+    at_most(&mut c.max_combined_texture_image_units, [32, 48, 96]);
+    at_most(&mut c.max_indexed_uniform_buffer, [24, 36, 72]);
+    at_most(&mut c.max_indexed_transform_feedback_buffer, [4, 4, 4]);
+    at_most(&mut c.max_indexed_shader_storage_buffer, [0, 4, 8]);
+    at_most(&mut c.max_indexed_atomic_counter_buffer, [0, 1, 1]);
+    optional(&mut c.max_texture_buffer_size, [0, 0, 65536]);
+    optional(&mut c.max_patch_vertices, [0, 0, 32]);
+    for count in [
+        &mut c.max_compute_work_group_count.0,
+        &mut c.max_compute_work_group_count.1,
+        &mut c.max_compute_work_group_count.2,
+    ] {
+        at_most(count, [0, 65535, 65535]);
+    }
+    if let Some(anisotropy) = &mut c.max_texture_max_anisotropy {
+        // the minimum of `GL_EXT_texture_filter_anisotropic`
+        *anisotropy = anisotropy.min(2.0);
+    }
+
+    let l = &mut c.limits;
+    at_most(&mut l.max_vertex_attribs, [16, 16, 16]);
+    at_most(&mut l.max_renderbuffer_size, [2048, 2048, 2048]);
+    at_most(&mut l.max_samples, [4, 4, 4]);
+    // the minimum of `GL_EXT_blend_func_extended`
+    optional(&mut l.max_dual_source_draw_buffers, [1, 1, 1]);
+    #[cfg(any(safegl_desktop, safegl_gles31))]
+    {
+        optional(&mut l.max_color_texture_samples, [1, 1, 1]);
+        optional(&mut l.max_depth_texture_samples, [1, 1, 1]);
+        optional(&mut l.max_integer_samples, [1, 1, 1]);
+    }
+    #[cfg(any(safegl_gl43, safegl_gles30))]
+    {
+        // the minimums of `GL_KHR_debug`, core in OpenGL ES 3.2
+        optional(&mut l.max_label_length, [256, 256, 256]);
+        optional(&mut l.max_debug_group_stack_depth, [64, 64, 64]);
+        optional(&mut l.max_debug_message_length, [1, 1, 1]);
+    }
+    #[cfg(any(safegl_gl43, safegl_gles32))]
+    if let Some(alignment) = &mut l.texture_buffer_offset_alignment {
+        // an alignment is a maximum
+        *alignment = (*alignment).max(256);
     }
 }

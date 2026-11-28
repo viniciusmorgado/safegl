@@ -1,6 +1,7 @@
 use crate::DrawError;
 
-use crate::uniforms::{SamplerBehavior, SamplerWrapFunction};
+use crate::uniforms::{SamplerBehavior, SamplerNotSupportedError, SamplerWrapFunction};
+#[cfg(any(safegl_desktop, safegl_gles32, safegl_webgl))]
 use crate::version::{Api, Version};
 
 use crate::context::CommandContext;
@@ -16,26 +17,29 @@ pub struct SamplerObject {
 }
 
 impl SamplerObject {
-    /// Builds a new sampler object.
-    pub fn new(ctxt: &mut CommandContext<'_>, behavior: &SamplerBehavior) -> SamplerObject {
+    /// Builds a new sampler object, which fails when the context is lost.
+    pub fn new(
+        ctxt: &mut CommandContext<'_>,
+        behavior: &SamplerBehavior,
+    ) -> Result<SamplerObject, DrawError> {
         // sampler objects are core in OpenGL 3.3 and OpenGL ES 3.0
-        let sampler = unsafe { ctxt.glow.create_sampler().expect("glGenSamplers failed") };
+        let sampler = unsafe { ctxt.glow.create_sampler() }.map_err(|_| DrawError::ContextLost)?;
 
         unsafe {
             ctxt.glow.sampler_parameter_i32(
                 sampler,
                 glow::TEXTURE_WRAP_S,
-                wrap_mode(ctxt, behavior.wrap_function.0) as gl::types::GLint,
+                behavior.wrap_function.0.to_glenum() as gl::types::GLint,
             );
             ctxt.glow.sampler_parameter_i32(
                 sampler,
                 glow::TEXTURE_WRAP_T,
-                wrap_mode(ctxt, behavior.wrap_function.1) as gl::types::GLint,
+                behavior.wrap_function.1.to_glenum() as gl::types::GLint,
             );
             ctxt.glow.sampler_parameter_i32(
                 sampler,
                 glow::TEXTURE_WRAP_R,
-                wrap_mode(ctxt, behavior.wrap_function.2) as gl::types::GLint,
+                behavior.wrap_function.2.to_glenum() as gl::types::GLint,
             );
             ctxt.glow.sampler_parameter_i32(
                 sampler,
@@ -52,7 +56,7 @@ impl SamplerObject {
                 ctxt.glow.sampler_parameter_i32(
                     sampler,
                     glow::TEXTURE_COMPARE_MODE,
-                    gl::COMPARE_R_TO_TEXTURE as gl::types::GLint,
+                    gl::COMPARE_REF_TO_TEXTURE as gl::types::GLint,
                 );
                 ctxt.glow.sampler_parameter_i32(
                     sampler,
@@ -61,13 +65,23 @@ impl SamplerObject {
                 );
             }
 
+            // `check_support` made sure that border colors are supported
+            #[cfg(any(safegl_desktop, safegl_gles32))]
             if let Some(color) = behavior.border_color {
-                if is_border_clamp_supported(ctxt) {
-                    ctxt.glow.sampler_parameter_f32_slice(
-                        sampler,
-                        glow::TEXTURE_BORDER_COLOR,
-                        &color.to_f32(),
-                    );
+                set_border_color(ctxt, sampler, color);
+            }
+
+            let lod = behavior.level_of_detail;
+            if lod != Default::default() {
+                ctxt.glow
+                    .sampler_parameter_f32(sampler, glow::TEXTURE_MIN_LOD, lod.min);
+                ctxt.glow
+                    .sampler_parameter_f32(sampler, glow::TEXTURE_MAX_LOD, lod.max);
+                // `GL_TEXTURE_LOD_BIAS` is a sampler parameter of desktop OpenGL only
+                #[cfg(safegl_desktop)]
+                if ctxt.version.0 == Api::Gl {
+                    ctxt.glow
+                        .sampler_parameter_f32(sampler, glow::TEXTURE_LOD_BIAS, lod.bias);
                 }
             }
 
@@ -81,12 +95,21 @@ impl SamplerObject {
                 ctxt.glow
                     .sampler_parameter_f32(sampler, glow::TEXTURE_MAX_ANISOTROPY_EXT, value);
             }
+
+            // `check_support` made sure that the decoding can be skipped
+            if !behavior.srgb_decode {
+                ctxt.glow.sampler_parameter_i32(
+                    sampler,
+                    gl::TEXTURE_SRGB_DECODE_EXT,
+                    gl::SKIP_DECODE_EXT as gl::types::GLint,
+                );
+            }
         }
 
-        SamplerObject {
+        Ok(SamplerObject {
             id: sampler,
             destroyed: false,
-        }
+        })
     }
 
     ///
@@ -95,7 +118,9 @@ impl SamplerObject {
         self.destroyed = true;
 
         unsafe {
-            ctxt.glow.delete_sampler(self.id);
+            if !ctxt.objects_lost() {
+                ctxt.glow.delete_sampler(self.id);
+            }
         }
     }
 }
@@ -116,12 +141,54 @@ impl Drop for SamplerObject {
     }
 }
 
-/// Returns the OpenGL wrap mode of `function`.
-///
-/// Like the anisotropy, which is clamped to the maximum the backend supports, a wrap function
-/// that OpenGL ES (or WebGL) doesn't support falls back to the closest supported one,
-/// `GL_CLAMP_TO_EDGE`, instead of failing.
+/// Sets the border color of `sampler`, with the entry point of its kind: integer border colors
+/// are given with `glSamplerParameterIiv` and `glSamplerParameterIuiv`, core in OpenGL 3.3 and
+/// OpenGL ES 3.2, and suffixed by the border clamp extensions of OpenGL ES.
+#[cfg(any(safegl_desktop, safegl_gles32))]
+unsafe fn set_border_color(
+    ctxt: &mut CommandContext<'_>,
+    sampler: glow::Sampler,
+    color: crate::uniforms::BorderColor,
+) {
+    use crate::handles::RawName;
+    use crate::uniforms::BorderColorValue;
+
+    let core = ctxt.version.0 == Api::Gl || ctxt.version >= &Version(Api::GlEs, 3, 2);
+    let name = sampler.raw_name();
+    match color.value() {
+        BorderColorValue::Float(color) => {
+            ctxt.glow
+                .sampler_parameter_f32_slice(sampler, glow::TEXTURE_BORDER_COLOR, &color);
+        }
+        BorderColorValue::Int(color) => {
+            if core {
+                ctxt.extra
+                    .SamplerParameterIiv(name, gl::TEXTURE_BORDER_COLOR, color.as_ptr());
+            } else if ctxt.extensions.gl_ext_texture_border_clamp {
+                ctxt.extra
+                    .SamplerParameterIivEXT(name, gl::TEXTURE_BORDER_COLOR, color.as_ptr());
+            } else {
+                ctxt.extra
+                    .SamplerParameterIivOES(name, gl::TEXTURE_BORDER_COLOR, color.as_ptr());
+            }
+        }
+        BorderColorValue::UnsignedInt(color) => {
+            if core {
+                ctxt.extra
+                    .SamplerParameterIuiv(name, gl::TEXTURE_BORDER_COLOR, color.as_ptr());
+            } else if ctxt.extensions.gl_ext_texture_border_clamp {
+                ctxt.extra
+                    .SamplerParameterIuivEXT(name, gl::TEXTURE_BORDER_COLOR, color.as_ptr());
+            } else {
+                ctxt.extra
+                    .SamplerParameterIuivOES(name, gl::TEXTURE_BORDER_COLOR, color.as_ptr());
+            }
+        }
+    }
+}
+
 /// Returns true if `GL_CLAMP_TO_BORDER` and border colors are supported.
+#[cfg(any(safegl_desktop, safegl_gles32))]
 fn is_border_clamp_supported(ctxt: &CommandContext<'_>) -> bool {
     ctxt.version.0 == Api::Gl
         || ctxt.version >= &Version(Api::GlEs, 3, 2)
@@ -129,21 +196,48 @@ fn is_border_clamp_supported(ctxt: &CommandContext<'_>) -> bool {
         || ctxt.extensions.gl_oes_texture_border_clamp
 }
 
-fn wrap_mode(ctxt: &CommandContext<'_>, function: SamplerWrapFunction) -> gl::types::GLenum {
-    let supported = ctxt.version.0 == Api::Gl
-        || match function {
-            SamplerWrapFunction::BorderClamp => is_border_clamp_supported(ctxt),
-            SamplerWrapFunction::MirrorClamp => ctxt.extensions.gl_ext_texture_mirror_clamp_to_edge,
-            SamplerWrapFunction::Repeat
-            | SamplerWrapFunction::Mirror
-            | SamplerWrapFunction::Clamp => true,
-        };
-
-    if supported {
-        function.to_glenum()
-    } else {
-        gl::CLAMP_TO_EDGE
+/// Returns true if the backend has the wrap function.
+fn is_wrap_function_supported(ctxt: &CommandContext<'_>, function: SamplerWrapFunction) -> bool {
+    match function {
+        #[cfg(any(safegl_desktop, safegl_gles32))]
+        SamplerWrapFunction::BorderClamp => is_border_clamp_supported(ctxt),
+        #[cfg(any(safegl_gl44, safegl_webgl))]
+        SamplerWrapFunction::MirrorClamp => {
+            ctxt.version >= &Version(Api::Gl, 4, 4)
+                || ctxt.extensions.gl_arb_texture_mirror_clamp_to_edge
+                || ctxt.extensions.gl_ext_texture_mirror_clamp_to_edge
+        }
+        SamplerWrapFunction::Repeat | SamplerWrapFunction::Mirror | SamplerWrapFunction::Clamp => {
+            true
+        }
     }
+}
+
+/// Checks that the backend can sample with `behavior`: its wrap functions, its border color
+/// and its anisotropy. The anisotropy above the maximum of the backend is clamped.
+pub fn check_support(
+    ctxt: &CommandContext<'_>,
+    behavior: &SamplerBehavior,
+) -> Result<(), SamplerNotSupportedError> {
+    let (s, t, r) = behavior.wrap_function;
+    for function in [s, t, r] {
+        if !is_wrap_function_supported(ctxt, function) {
+            return Err(SamplerNotSupportedError::WrapFunction(function));
+        }
+    }
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    if behavior.border_color.is_some() && !is_border_clamp_supported(ctxt) {
+        return Err(SamplerNotSupportedError::WrapFunction(
+            SamplerWrapFunction::BorderClamp,
+        ));
+    }
+    if behavior.max_anisotropy > 1 && ctxt.capabilities.max_texture_max_anisotropy.is_none() {
+        return Err(SamplerNotSupportedError::Anisotropy);
+    }
+    if !behavior.srgb_decode && !ctxt.extensions.gl_ext_texture_srgb_decode {
+        return Err(SamplerNotSupportedError::SrgbDecode);
+    }
+    Ok(())
 }
 
 /// Returns the sampler corresponding to the given behavior, or a draw error if
@@ -158,7 +252,8 @@ pub fn get_sampler(
     }
 
     // builds a new sampler
-    let sampler = SamplerObject::new(ctxt, behavior);
+    check_support(ctxt, behavior).map_err(DrawError::SamplerNotSupported)?;
+    let sampler = SamplerObject::new(ctxt, behavior)?;
     let id = sampler.get_id();
     ctxt.samplers.insert(*behavior, sampler);
     Ok(id)

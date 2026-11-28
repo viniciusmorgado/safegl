@@ -20,12 +20,15 @@ use std::rc::Rc;
 
 use crate::buffer::alloc::Alloc;
 use crate::buffer::alloc::CopyError;
+#[cfg(safegl_gl43)]
+use crate::buffer::{ClearBufferError, ClearContent};
 use crate::buffer::alloc::Mapping;
 use crate::buffer::alloc::ReadError;
 use crate::buffer::alloc::ReadMapping;
 use crate::buffer::alloc::WriteMapping;
 use crate::buffer::fences::Fences;
 use crate::buffer::fences::Inserter;
+use crate::buffer::AnyBitPattern;
 use crate::buffer::BufferCreationError;
 use crate::buffer::BufferMode;
 use crate::buffer::BufferType;
@@ -87,6 +90,7 @@ where
     ) -> Result<Buffer<T>, BufferCreationError>
     where
         F: Facade,
+        T: AnyBitPattern,
     {
         assert!(<T as Content>::is_size_suitable(size));
 
@@ -95,6 +99,16 @@ where
             fence: Some(Fences::new()),
             marker: PhantomData,
         })
+    }
+
+    /// The buffer of an allocation.
+    #[cfg(unix)]
+    pub(crate) fn from_alloc(alloc: Alloc) -> Buffer<T> {
+        Buffer {
+            alloc: Some(alloc),
+            fence: Some(Fences::new()),
+            marker: PhantomData,
+        }
     }
 
     /// Returns the context corresponding to this buffer.
@@ -124,6 +138,11 @@ where
     /// - For immutable buffers, creates a temporary buffer that contains the data then calls
     ///   `glCopyBufferSubData` to copy from the temporary buffer to the real one.
     /// - For other types, calls `glBufferSubData`.
+    ///
+    /// Writing to a buffer that the GPU still reads for previous draw commands makes the driver
+    /// wait for them, or copy the buffer. To update a buffer several times per frame, write to
+    /// different slices of a larger buffer, or call `invalidate` before writing it whole, which
+    /// tells the driver that the previous content isn't needed anymore.
     ///
     /// # Panic
     ///
@@ -164,12 +183,18 @@ where
     /// `glInvalidateBufferData` is not supported, does nothing.
     ///
     #[inline]
-    pub fn invalidate(&self) {
+    pub fn invalidate(&self)
+    where
+        T: AnyBitPattern,
+    {
         self.alloc.as_ref().unwrap().invalidate(0, self.get_size());
     }
 
     /// Reads the content of the buffer.
-    pub fn read(&self) -> Result<T::Owned, ReadError> {
+    pub fn read(&self) -> Result<T::Owned, ReadError>
+    where
+        T: AnyBitPattern,
+    {
         self.fence.as_ref().unwrap().wait(
             &mut self.alloc.as_ref().unwrap().get_context().make_current(),
             0..self.get_size(),
@@ -189,7 +214,10 @@ where
     ///   to the real buffer.
     /// - For other types, calls `glMapBuffer` or `glMapSubBuffer`.
     ///
-    pub fn map(&mut self) -> Mapping<'_, T> {
+    pub fn map(&mut self) -> Mapping<'_, T>
+    where
+        T: AnyBitPattern,
+    {
         self.fence.as_ref().unwrap().wait(
             &mut self.alloc.as_ref().unwrap().get_context().make_current(),
             0..self.get_size(),
@@ -208,7 +236,10 @@ where
     ///   maps it.
     /// - For other types, calls `glMapBuffer` or `glMapSubBuffer`.
     ///
-    pub fn map_read(&mut self) -> ReadMapping<'_, T> {
+    pub fn map_read(&mut self) -> ReadMapping<'_, T>
+    where
+        T: AnyBitPattern,
+    {
         self.fence.as_ref().unwrap().wait(
             &mut self.alloc.as_ref().unwrap().get_context().make_current(),
             0..self.get_size(),
@@ -239,9 +270,9 @@ where
 
     /// Copies the content of the buffer to another buffer.
     ///
-    /// # Panic
-    ///
-    /// Panics if `T` is unsized and the other buffer is too small.
+    /// Returns `CopyError::TargetTooSmall` if `T` is unsized and the other buffer is too small,
+    /// `CopyError::ContextMismatch` if it belongs to another context, and, on WebGL,
+    /// `CopyError::IndexBufferMismatch` if one buffer is an index buffer and the other one isn't.
     ///
     pub fn copy_to<'a, S>(&self, target: S) -> Result<(), CopyError>
     where
@@ -365,6 +396,7 @@ where
     ) -> Result<Buffer<T>, BufferCreationError>
     where
         F: Facade,
+        T: AnyBitPattern,
     {
         Alloc::empty(facade, ty, mem::size_of::<T>(), mode).map(|buffer| Buffer {
             alloc: Some(buffer),
@@ -388,6 +420,7 @@ where
     ) -> Result<Buffer<[T]>, BufferCreationError>
     where
         F: Facade,
+        T: AnyBitPattern,
     {
         Alloc::empty(facade, ty, len * mem::size_of::<T>(), mode).map(|buffer| Buffer {
             alloc: Some(buffer),
@@ -426,7 +459,7 @@ where
 
 impl<T> Buffer<[T]>
 where
-    T: PixelValue,
+    T: PixelValue + AnyBitPattern,
 {
     /// Reads the content of the buffer.
     #[inline]
@@ -510,14 +543,14 @@ where
         Alloc::unbind_pixel_unpack(ctxt)
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     #[inline]
     fn prepare_and_bind_for_query(&self, ctxt: &mut CommandContext<'_>) {
         let alloc = self.alloc.as_ref().unwrap();
         alloc.prepare_and_bind_for_query(ctxt);
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     #[inline]
     fn unbind_query(ctxt: &mut CommandContext<'_>) {
         Alloc::unbind_query(ctxt)
@@ -529,7 +562,13 @@ where
         alloc.prepare_and_bind_for_draw_indirect(ctxt);
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl46)]
+    fn prepare_and_bind_for_parameter(&self, ctxt: &mut CommandContext<'_>) {
+        let alloc = self.alloc.as_ref().unwrap();
+        alloc.prepare_and_bind_for_parameter(ctxt);
+    }
+
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_dispatch_indirect(&self, ctxt: &mut CommandContext<'_>) {
         let alloc = self.alloc.as_ref().unwrap();
@@ -546,7 +585,7 @@ where
         alloc.prepare_and_bind_for_uniform(ctxt, index, 0..alloc.get_size());
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_shared_storage(
         &self,
@@ -557,7 +596,7 @@ where
         alloc.prepare_and_bind_for_shared_storage(ctxt, index, 0..alloc.get_size());
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl42, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_atomic_counter(
         &self,
@@ -639,12 +678,18 @@ where
     /// Calls `glInvalidateBufferSubData` if supported.
     ///
     #[inline]
-    pub fn invalidate(&self) {
+    pub fn invalidate(&self)
+    where
+        T: AnyBitPattern,
+    {
         self.alloc.invalidate(self.bytes_start, self.get_size());
     }
 
     /// Reads the content of the buffer.
-    pub fn read(&self) -> Result<T::Owned, ReadError> {
+    pub fn read(&self) -> Result<T::Owned, ReadError>
+    where
+        T: AnyBitPattern,
+    {
         self.fence.wait(
             &mut self.alloc.get_context().make_current(),
             self.bytes_start..self.bytes_end,
@@ -655,9 +700,9 @@ where
 
     /// Copies the content of this slice to another slice.
     ///
-    /// # Panic
-    ///
-    /// Panics if `T` is unsized and the other buffer is too small.
+    /// Returns `CopyError::TargetTooSmall` if `T` is unsized and the other buffer is too small,
+    /// `CopyError::ContextMismatch` if it belongs to another context, and, on WebGL,
+    /// `CopyError::IndexBufferMismatch` if one buffer is an index buffer and the other one isn't.
     pub fn copy_to<S>(&self, target: S) -> Result<(), CopyError>
     where
         S: Into<BufferSlice<'a, T>>,
@@ -753,17 +798,36 @@ where
     /// OpenGL is performed.
     #[inline]
     pub fn slice<R: RangeArgument<usize>>(&self, range: R) -> Option<BufferSlice<'a, [T]>> {
-        if range.start().map_or(0, |e| *e) > self.len()
-            || range.end().map_or(0, |e| *e) > self.len()
-        {
+        let start = range.start().map_or(0, |e| *e);
+        let end = range.end().map_or(self.len(), |e| *e);
+        if start > end || end > self.len() {
             return None;
         }
 
         Some(BufferSlice {
             alloc: self.alloc,
-            bytes_start: self.bytes_start + range.start().map_or(0, |e| *e) * mem::size_of::<T>(),
-            bytes_end: self.bytes_start
-                + range.end().map_or(self.len(), |e| *e) * mem::size_of::<T>(),
+            bytes_start: self.bytes_start + start * mem::size_of::<T>(),
+            bytes_end: self.bytes_start + end * mem::size_of::<T>(),
+            fence: self.fence,
+            marker: PhantomData,
+        })
+    }
+
+    /// Builds a slice of the element at `index`, for the operations that take a single value,
+    /// such as writing the result of a query. Returns `None` if out of range.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<BufferSlice<'a, T>>
+    where
+        T: Content,
+    {
+        if index >= self.len() {
+            return None;
+        }
+
+        Some(BufferSlice {
+            alloc: self.alloc,
+            bytes_start: self.bytes_start + index * mem::size_of::<T>(),
+            bytes_end: self.bytes_start + (index + 1) * mem::size_of::<T>(),
             fence: self.fence,
             marker: PhantomData,
         })
@@ -772,7 +836,7 @@ where
 
 impl<'a, T> BufferSlice<'a, [T]>
 where
-    T: PixelValue + 'a,
+    T: PixelValue + AnyBitPattern + 'a,
 {
     /// Reads the content of the buffer.
     #[inline]
@@ -828,6 +892,71 @@ where
     #[inline]
     fn from(b: &'a mut Buffer<T>) -> BufferSlice<'a, T> {
         b.as_slice()
+    }
+}
+
+#[cfg(safegl_gl43)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl43)))]
+impl<T: ?Sized> Buffer<T>
+where
+    T: ClearContent,
+{
+    /// Fills the buffer with copies of `value`, bit for bit, on the GPU
+    /// (`glClearBufferSubData`).
+    ///
+    /// Needs OpenGL 4.3 or `GL_ARB_clear_buffer_object`, otherwise returns
+    /// `ClearBufferError::NotSupported`.
+    #[inline]
+    pub fn clear(&self, value: T::Value) -> Result<(), ClearBufferError> {
+        self.as_slice().clear(value)
+    }
+}
+
+#[cfg(safegl_gl43)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl43)))]
+impl<'a, T: ?Sized> BufferSlice<'a, T>
+where
+    T: ClearContent + 'a,
+{
+    /// Fills the slice with copies of `value`, bit for bit, on the GPU
+    /// (`glClearBufferSubData`).
+    ///
+    /// Needs OpenGL 4.3 or `GL_ARB_clear_buffer_object`, otherwise returns
+    /// `ClearBufferError::NotSupported`.
+    pub fn clear(&self, value: T::Value) -> Result<(), ClearBufferError> {
+        self.alloc
+            .clear(self.bytes_start..self.bytes_end, &value)?;
+
+        if let Some(inserter) = self.add_fence() {
+            let mut ctxt = self.alloc.get_context().make_current();
+            inserter.insert(&mut ctxt);
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(safegl_gl43)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl43)))]
+impl<'a, T: ?Sized> BufferMutSlice<'a, T>
+where
+    T: ClearContent + 'a,
+{
+    /// Fills the slice with copies of `value`, bit for bit, on the GPU
+    /// (`glClearBufferSubData`).
+    ///
+    /// Needs OpenGL 4.3 or `GL_ARB_clear_buffer_object`, otherwise returns
+    /// `ClearBufferError::NotSupported`.
+    pub fn clear(&self, value: T::Value) -> Result<(), ClearBufferError> {
+        self.alloc
+            .clear(self.bytes_start..self.bytes_end, &value)?;
+
+        if let Some(inserter) = self.add_fence() {
+            let mut ctxt = self.alloc.get_context().make_current();
+            inserter.insert(&mut ctxt);
+        }
+
+        Ok(())
     }
 }
 
@@ -889,13 +1018,13 @@ where
         Alloc::unbind_pixel_unpack(ctxt)
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     #[inline]
     fn prepare_and_bind_for_query(&self, ctxt: &mut CommandContext<'_>) {
         self.alloc.prepare_and_bind_for_query(ctxt);
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     #[inline]
     fn unbind_query(ctxt: &mut CommandContext<'_>) {
         Alloc::unbind_query(ctxt)
@@ -906,7 +1035,12 @@ where
         self.alloc.prepare_and_bind_for_draw_indirect(ctxt);
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl46)]
+    fn prepare_and_bind_for_parameter(&self, ctxt: &mut CommandContext<'_>) {
+        self.alloc.prepare_and_bind_for_parameter(ctxt);
+    }
+
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_dispatch_indirect(&self, ctxt: &mut CommandContext<'_>) {
         self.alloc.prepare_and_bind_for_dispatch_indirect(ctxt);
@@ -919,35 +1053,41 @@ where
         index: gl::types::GLuint,
     ) {
         self.alloc
-            .prepare_and_bind_for_uniform(ctxt, index, 0..self.alloc.get_size());
+            .prepare_and_bind_for_uniform(ctxt, index, self.bytes_start..self.bytes_end);
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_shared_storage(
         &self,
         ctxt: &mut CommandContext<'_>,
         index: gl::types::GLuint,
     ) {
-        self.alloc
-            .prepare_and_bind_for_shared_storage(ctxt, index, 0..self.alloc.get_size());
+        self.alloc.prepare_and_bind_for_shared_storage(
+            ctxt,
+            index,
+            self.bytes_start..self.bytes_end,
+        );
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl42, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_atomic_counter(
         &self,
         ctxt: &mut CommandContext<'_>,
         index: gl::types::GLuint,
     ) {
-        self.alloc
-            .prepare_and_bind_for_atomic_counter(ctxt, index, 0..self.alloc.get_size());
+        self.alloc.prepare_and_bind_for_atomic_counter(
+            ctxt,
+            index,
+            self.bytes_start..self.bytes_end,
+        );
     }
 
     #[inline]
     fn bind_to_transform_feedback(&self, ctxt: &mut CommandContext<'_>, index: gl::types::GLuint) {
         self.alloc
-            .bind_to_transform_feedback(ctxt, index, 0..self.alloc.get_size());
+            .bind_to_transform_feedback(ctxt, index, self.bytes_start..self.bytes_end);
     }
 }
 
@@ -985,7 +1125,10 @@ where
     /// - For other types, calls `glMapBuffer` or `glMapSubBuffer`.
     ///
     #[inline]
-    pub fn map(self) -> Mapping<'a, T> {
+    pub fn map(self) -> Mapping<'a, T>
+    where
+        T: AnyBitPattern,
+    {
         self.fence.wait(
             &mut self.alloc.get_context().make_current(),
             self.bytes_start..self.bytes_end,
@@ -1004,7 +1147,10 @@ where
     /// - For other types, calls `glMapBuffer` or `glMapSubBuffer`.
     ///
     #[inline]
-    pub fn map_read(self) -> ReadMapping<'a, T> {
+    pub fn map_read(self) -> ReadMapping<'a, T>
+    where
+        T: AnyBitPattern,
+    {
         self.fence.wait(
             &mut self.alloc.get_context().make_current(),
             self.bytes_start..self.bytes_end,
@@ -1065,21 +1211,27 @@ where
     /// Calls `glInvalidateBufferSubData` if supported.
     ///
     #[inline]
-    pub fn invalidate(&self) {
+    pub fn invalidate(&self)
+    where
+        T: AnyBitPattern,
+    {
         self.alloc.invalidate(self.bytes_start, self.get_size());
     }
 
     /// Reads the content of the buffer.
     #[inline]
-    pub fn read(&self) -> Result<T::Owned, ReadError> {
+    pub fn read(&self) -> Result<T::Owned, ReadError>
+    where
+        T: AnyBitPattern,
+    {
         unsafe { self.alloc.read::<T>(self.bytes_start..self.bytes_end) }
     }
 
     /// Copies the content of this slice to another slice.
     ///
-    /// # Panic
-    ///
-    /// Panics if `T` is unsized and the other buffer is too small.
+    /// Returns `CopyError::TargetTooSmall` if `T` is unsized and the other buffer is too small,
+    /// `CopyError::ContextMismatch` if it belongs to another context, and, on WebGL,
+    /// `CopyError::IndexBufferMismatch` if one buffer is an index buffer and the other one isn't.
     pub fn copy_to<S>(&self, target: S) -> Result<(), CopyError>
     where
         S: Into<BufferSlice<'a, T>>,
@@ -1175,17 +1327,16 @@ where
     /// OpenGL is performed.
     #[inline]
     pub fn slice<R: RangeArgument<usize>>(self, range: R) -> Option<BufferMutSlice<'a, [T]>> {
-        if range.start().map_or(0, |e| *e) > self.len()
-            || range.end().map_or(0, |e| *e) > self.len()
-        {
+        let start = range.start().map_or(0, |e| *e);
+        let end = range.end().map_or(self.len(), |e| *e);
+        if start > end || end > self.len() {
             return None;
         }
 
-        let len = self.len();
         Some(BufferMutSlice {
             alloc: self.alloc,
-            bytes_start: self.bytes_start + range.start().map_or(0, |e| *e) * mem::size_of::<T>(),
-            bytes_end: self.bytes_start + range.end().map_or(len, |e| *e) * mem::size_of::<T>(),
+            bytes_start: self.bytes_start + start * mem::size_of::<T>(),
+            bytes_end: self.bytes_start + end * mem::size_of::<T>(),
             fence: self.fence,
             marker: PhantomData,
         })
@@ -1194,7 +1345,7 @@ where
 
 impl<'a, T> BufferMutSlice<'a, [T]>
 where
-    T: PixelValue + 'a,
+    T: PixelValue + AnyBitPattern + 'a,
 {
     /// Reads the content of the buffer.
     #[inline]
@@ -1361,7 +1512,7 @@ impl BufferAny {
     #[inline]
     pub unsafe fn read<T>(&self) -> Result<T::Owned, ReadError>
     where
-        T: Content,
+        T: Content + AnyBitPattern,
     {
         // TODO: add check
         self.fence.wait(
@@ -1445,13 +1596,13 @@ impl BufferExt for BufferAny {
         Alloc::unbind_pixel_unpack(ctxt)
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     #[inline]
     fn prepare_and_bind_for_query(&self, ctxt: &mut CommandContext<'_>) {
         self.alloc.prepare_and_bind_for_query(ctxt);
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     #[inline]
     fn unbind_query(ctxt: &mut CommandContext<'_>) {
         Alloc::unbind_query(ctxt)
@@ -1462,7 +1613,12 @@ impl BufferExt for BufferAny {
         self.alloc.prepare_and_bind_for_draw_indirect(ctxt);
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl46)]
+    fn prepare_and_bind_for_parameter(&self, ctxt: &mut CommandContext<'_>) {
+        self.alloc.prepare_and_bind_for_parameter(ctxt);
+    }
+
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_dispatch_indirect(&self, ctxt: &mut CommandContext<'_>) {
         self.alloc.prepare_and_bind_for_dispatch_indirect(ctxt);
@@ -1478,7 +1634,7 @@ impl BufferExt for BufferAny {
             .prepare_and_bind_for_uniform(ctxt, index, 0..self.alloc.get_size());
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_shared_storage(
         &self,
@@ -1489,7 +1645,7 @@ impl BufferExt for BufferAny {
             .prepare_and_bind_for_shared_storage(ctxt, index, 0..self.alloc.get_size());
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl42, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_atomic_counter(
         &self,
@@ -1518,11 +1674,64 @@ pub struct BufferAnySlice<'a> {
 }
 
 impl<'a> BufferAnySlice<'a> {
+    /// Makes the buffer an index buffer of indices of `size` bytes, created with `content`.
+    pub(crate) fn set_index_size(&self, size: usize, content: &[u8]) {
+        self.alloc.set_index_size(size, content);
+    }
+
+    /// Returns true if the slice is in an index buffer whose indices may hold the largest value
+    /// of their type, at which WebGL always restarts primitives.
+    pub(crate) fn may_hold_restart_index(&self) -> bool {
+        self.alloc.may_hold_restart_index()
+    }
+
     /// Changes the number of bytes of each element of the slice.
     #[inline]
     pub(crate) fn with_elements_size(mut self, elements_size: usize) -> BufferAnySlice<'a> {
         self.elements_size = elements_size;
         self
+    }
+
+    /// Calls `glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT)` if a shader wrote the buffer since
+    /// the last barrier, before a buffer texture of it is sampled.
+    #[inline]
+    pub(crate) fn prepare_for_texture_fetch(&self, ctxt: &mut CommandContext<'_>) {
+        self.alloc.prepare_for_texture_fetch(ctxt);
+    }
+
+    /// Calls `glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)` if a shader wrote the buffer
+    /// since the last barrier, before a buffer texture of it is bound to an image unit.
+    #[cfg(any(safegl_gl42, safegl_gles32))]
+    #[inline]
+    pub(crate) fn prepare_for_image_access(&self, ctxt: &mut CommandContext<'_>, will_write: bool) {
+        self.alloc.prepare_for_image_access(ctxt, will_write);
+    }
+}
+
+#[cfg(any(safegl_gl43, safegl_gles30))]
+impl<T: ?Sized + Content> crate::debug::sealed::Labeled for Buffer<T> {
+    fn labeled_object(
+        &self,
+    ) -> (&crate::context::Context, crate::debug::sealed::LabeledObject) {
+        (
+            self.get_context(),
+            crate::debug::sealed::LabeledObject::Object(crate::gl::BUFFER, self.get_id().0.get()),
+        )
+    }
+}
+
+#[cfg(any(safegl_gl43, safegl_gles30))]
+impl crate::debug::sealed::Labeled for BufferAny {
+    fn labeled_object(
+        &self,
+    ) -> (&crate::context::Context, crate::debug::sealed::LabeledObject) {
+        (
+            self.alloc.get_context(),
+            crate::debug::sealed::LabeledObject::Object(
+                crate::gl::BUFFER,
+                self.alloc.get_id().0.get(),
+            ),
+        )
     }
 }
 
@@ -1631,13 +1840,13 @@ impl<'a> BufferExt for BufferAnySlice<'a> {
         Alloc::unbind_pixel_unpack(ctxt)
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     #[inline]
     fn prepare_and_bind_for_query(&self, ctxt: &mut CommandContext<'_>) {
         self.alloc.prepare_and_bind_for_query(ctxt);
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     #[inline]
     fn unbind_query(ctxt: &mut CommandContext<'_>) {
         Alloc::unbind_query(ctxt)
@@ -1648,7 +1857,12 @@ impl<'a> BufferExt for BufferAnySlice<'a> {
         self.alloc.prepare_and_bind_for_draw_indirect(ctxt);
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl46)]
+    fn prepare_and_bind_for_parameter(&self, ctxt: &mut CommandContext<'_>) {
+        self.alloc.prepare_and_bind_for_parameter(ctxt);
+    }
+
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_dispatch_indirect(&self, ctxt: &mut CommandContext<'_>) {
         self.alloc.prepare_and_bind_for_dispatch_indirect(ctxt);
@@ -1661,34 +1875,40 @@ impl<'a> BufferExt for BufferAnySlice<'a> {
         index: gl::types::GLuint,
     ) {
         self.alloc
-            .prepare_and_bind_for_uniform(ctxt, index, 0..self.alloc.get_size());
+            .prepare_and_bind_for_uniform(ctxt, index, self.bytes_start..self.bytes_end);
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_shared_storage(
         &self,
         ctxt: &mut CommandContext<'_>,
         index: gl::types::GLuint,
     ) {
-        self.alloc
-            .prepare_and_bind_for_shared_storage(ctxt, index, 0..self.alloc.get_size());
+        self.alloc.prepare_and_bind_for_shared_storage(
+            ctxt,
+            index,
+            self.bytes_start..self.bytes_end,
+        );
     }
 
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl42, safegl_gles31))]
     #[inline]
     fn prepare_and_bind_for_atomic_counter(
         &self,
         ctxt: &mut CommandContext<'_>,
         index: gl::types::GLuint,
     ) {
-        self.alloc
-            .prepare_and_bind_for_atomic_counter(ctxt, index, 0..self.alloc.get_size());
+        self.alloc.prepare_and_bind_for_atomic_counter(
+            ctxt,
+            index,
+            self.bytes_start..self.bytes_end,
+        );
     }
 
     #[inline]
     fn bind_to_transform_feedback(&self, ctxt: &mut CommandContext<'_>, index: gl::types::GLuint) {
         self.alloc
-            .bind_to_transform_feedback(ctxt, index, 0..self.alloc.get_size());
+            .bind_to_transform_feedback(ctxt, index, self.bytes_start..self.bytes_end);
     }
 }

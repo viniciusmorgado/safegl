@@ -9,7 +9,7 @@ use crate::buffer::{
     Content,
 };
 use crate::vertex::format::VertexFormat;
-use crate::vertex::{PerInstance, Vertex, VerticesSource};
+use crate::vertex::{InstanceRate, PerInstance, Vertex, VerticesSource};
 
 use crate::GlObject;
 
@@ -99,13 +99,13 @@ where
     /// The attributes are still passed to the vertex shader, but each entry is passed
     /// for each different instance.
     #[inline]
-    pub fn per_instance(&'b self) -> Result<PerInstance<'b>, InstancingNotSupported> {
+    pub fn per_instance(&'b self) -> PerInstance<'b> {
         // instancing is core in OpenGL 3.3 and OpenGL ES 3.0
         let slice = self
             .buffer
             .as_slice_any()
             .with_elements_size(self.elements_size);
-        Ok(PerInstance(slice, self.bindings))
+        PerInstance::new(slice, self.bindings)
     }
 }
 
@@ -202,6 +202,7 @@ where
     pub fn empty<F: ?Sized>(facade: &F, elements: usize) -> Result<VertexBuffer<T>, CreationError>
     where
         F: Facade,
+        T: crate::buffer::AnyBitPattern,
     {
         VertexBuffer::empty_impl(facade, elements, BufferMode::Default)
     }
@@ -216,6 +217,7 @@ where
     ) -> Result<VertexBuffer<T>, CreationError>
     where
         F: Facade,
+        T: crate::buffer::AnyBitPattern,
     {
         VertexBuffer::empty_impl(facade, elements, BufferMode::Dynamic)
     }
@@ -230,6 +232,7 @@ where
     ) -> Result<VertexBuffer<T>, CreationError>
     where
         F: Facade,
+        T: crate::buffer::AnyBitPattern,
     {
         VertexBuffer::empty_impl(facade, elements, BufferMode::Persistent)
     }
@@ -244,6 +247,7 @@ where
     ) -> Result<VertexBuffer<T>, CreationError>
     where
         F: Facade,
+        T: crate::buffer::AnyBitPattern,
     {
         VertexBuffer::empty_impl(facade, elements, BufferMode::Immutable)
     }
@@ -256,6 +260,7 @@ where
     ) -> Result<VertexBuffer<T>, CreationError>
     where
         F: Facade,
+        T: crate::buffer::AnyBitPattern,
     {
         if !T::is_supported(facade) {
             return Err(CreationError::FormatNotSupported);
@@ -380,13 +385,13 @@ where
     /// geometry for each element in this buffer. The attributes are still passed to the
     /// vertex shader, but each entry is passed for each different instance.
     #[inline]
-    pub fn per_instance(&self) -> Result<PerInstance<'_>, InstancingNotSupported> {
+    pub fn per_instance(&self) -> PerInstance<'_> {
         // instancing is core in OpenGL 3.3 and OpenGL ES 3.0
         let slice = self
             .buffer
             .as_slice_any()
             .with_elements_size(self.elements_size);
-        Ok(PerInstance(slice, self.bindings))
+        PerInstance::new(slice, self.bindings)
     }
 }
 
@@ -492,7 +497,7 @@ where
             .buffer
             .as_slice_any()
             .with_elements_size(this.elements_size);
-        VerticesSource::VertexBuffer(slice, this.bindings, false)
+        VerticesSource::VertexBuffer(slice, this.bindings, InstanceRate::PerVertex)
     }
 }
 
@@ -538,7 +543,7 @@ where
             .buffer
             .as_slice_any()
             .with_elements_size(this.elements_size);
-        VerticesSource::VertexBuffer(slice, this.bindings, false)
+        VerticesSource::VertexBuffer(slice, this.bindings, InstanceRate::PerVertex)
     }
 }
 
@@ -596,9 +601,9 @@ impl VertexBufferAny {
     /// geometry for each element in this buffer. The attributes are still passed to the
     /// vertex shader, but each entry is passed for each different instance.
     #[inline]
-    pub fn per_instance(&self) -> Result<PerInstance<'_>, InstancingNotSupported> {
+    pub fn per_instance(&self) -> PerInstance<'_> {
         // instancing is core in OpenGL 3.3 and OpenGL ES 3.0
-        Ok(PerInstance(self.buffer.as_slice_any(), self.bindings))
+        PerInstance::new(self.buffer.as_slice_any(), self.bindings)
     }
 }
 
@@ -642,10 +647,10 @@ impl DerefMut for VertexBufferAny {
 impl<'a> From<&'a VertexBufferAny> for VerticesSource<'a> {
     #[inline]
     fn from(this: &VertexBufferAny) -> VerticesSource<'_> {
-        VerticesSource::VertexBuffer(this.buffer.as_slice_any(), this.bindings, false)
+        VerticesSource::VertexBuffer(
+            this.buffer.as_slice_any(),
+            this.bindings,
+            InstanceRate::PerVertex,
+        )
     }
 }
-
-/// Instancing is not supported by the backend.
-#[derive(Debug, Copy, Clone)]
-pub struct InstancingNotSupported;

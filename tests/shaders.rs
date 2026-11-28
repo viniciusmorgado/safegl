@@ -4,16 +4,20 @@
 #[macro_use]
 extern crate safegl;
 
+#[cfg(any(safegl_gl41, safegl_gles30))]
 use safegl::Surface;
 
 mod support;
+
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
 
 #[test]
 fn program_creation() {
     let display = support::build_display();
 
     // compiling shaders and linking them together
-    safegl::Program::from_source(
+    support::program_from_legacy(
         &display,
         // vertex shader
         "
@@ -40,8 +44,6 @@ fn program_creation() {
                 gl_FragColor = vec4(vColor, 1.0);
             }
         ",
-        // geometry shader
-        None,
     )
     .unwrap();
 
@@ -59,11 +61,13 @@ fn program_compilation_error() {
         "invalid glsl code",
         // fragment shader
         "
-            #version 110
-            varying vec3 vColor;
+            #version 330
+
+            out vec4 f_color;
+            in vec3 vColor;
 
             void main() {
-                gl_FragColor = vec4(vColor, 1.0);
+                f_color = vec4(vColor, 1.0);
             }
         ",
         // geometry shader
@@ -78,43 +82,28 @@ fn program_compilation_error() {
     display.assert_no_error(None);
 }
 
-// This test is disabled because some OpenGL drivers don't catch
-// the linking error (even though they are supposed to)
 #[test]
-#[ignore]
 fn program_linking_error() {
     let display = support::build_display();
+    let header = if support::is_gles(&display) {
+        "#version 300 es\nprecision highp float;\n"
+    } else {
+        "#version 330\n"
+    };
 
-    // compiling shaders and linking them together
+    // the uniform `u` is a `float` in the vertex shader and a `vec4` in the fragment shader,
+    // which only the linker can find out (browsers check that every function called is defined
+    // when they compile, and some drivers link outputs and inputs of different sizes)
     let program = safegl::Program::from_source(
         &display,
-        // vertex shader
-        "
-            #version 110
-
-            varying vec3 output1;
-
-            void main() {
-                gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
-                output1 = vec3(0.0, 0.0, 0.0);
-            }
-        ",
-        // fragment shader
-        "
-            #version 110
-            varying vec3 output2;
-
-            void main() {
-                gl_FragColor = vec4(output2, 1.0);
-            }
-        ",
-        // geometry shader
+        &format!("{header}uniform float u;\nvoid main() {{ gl_Position = vec4(u); }}"),
+        &format!("{header}uniform vec4 u;\nout vec4 color;\nvoid main() {{ color = u; }}"),
         None,
     );
 
     match program {
         Err(safegl::LinkingError(_)) => (),
-        _ => panic!(),
+        other => panic!("{:?}", other.err()),
     };
 
     display.assert_no_error(None);
@@ -124,7 +113,7 @@ fn program_linking_error() {
 fn get_frag_data_location() {
     let display = support::build_display();
 
-    let program = safegl::Program::from_source(
+    let program = support::program_from_legacy(
         &display,
         "
             #version 110
@@ -142,14 +131,9 @@ fn get_frag_data_location() {
                 color = vec4(1.0, 1.0, 1.0, 1.0);
             }
         ",
-        None,
     );
 
-    // ignoring test in case of compilation error (version 1.30 may not be supported)
-    let program = match program {
-        Ok(p) => p,
-        Err(_) => return,
-    };
+    let program = program.unwrap();
 
     assert!(program.get_frag_data_location("color").is_some());
     assert!(program.get_frag_data_location("unexisting").is_none());
@@ -161,6 +145,9 @@ fn get_frag_data_location() {
 fn get_uniform_blocks() {
     let display = support::build_display();
 
+    if !display.is_glsl_version_supported(&safegl::Version(safegl::Api::Gl, 3, 3)) {
+        return;
+    }
     let program = safegl::Program::from_source(
         &display,
         "
@@ -176,7 +163,7 @@ fn get_uniform_blocks() {
             }
         ",
         "
-            #version 130
+            #version 330
 
             out vec4 color;
 
@@ -187,11 +174,7 @@ fn get_uniform_blocks() {
         None,
     );
 
-    // ignoring test in case of compilation error (version may not be supported)
-    let program = match program {
-        Ok(p) => p,
-        Err(_) => return,
-    };
+    let program = program.unwrap();
 
     let blocks = program.get_uniform_blocks();
 
@@ -223,9 +206,11 @@ fn get_uniform_blocks() {
         if let safegl::program::BlockLayout::Array {
             ref content,
             length,
+            stride,
         } = members[0].1
         {
             assert_eq!(length, 12);
+            assert!(stride >= 4);
             if let safegl::program::BlockLayout::BasicType {
                 ty,
                 offset_in_buffer,
@@ -246,11 +231,12 @@ fn get_uniform_blocks() {
     display.assert_no_error(None);
 }
 
+#[cfg(any(safegl_gl41, safegl_gles30))]
 #[test]
 fn get_program_binary() {
     let display = support::build_display();
 
-    let program = safegl::Program::from_source(
+    let program = support::program_from_legacy(
         &display,
         "
             #version 110
@@ -275,12 +261,12 @@ fn get_program_binary() {
                 gl_FragColor = vec4(vColor, 1.0);
             }
         ",
-        None,
     )
     .unwrap();
 
     let binary = match program.get_binary() {
-        Err(_) => return,
+        Err(safegl::program::GetBinaryError::NotSupported) => return,
+        Err(e) => panic!("{:?}", e),
         Ok(bin) => bin,
     };
 
@@ -289,11 +275,12 @@ fn get_program_binary() {
     display.assert_no_error(None);
 }
 
+#[cfg(any(safegl_gl41, safegl_gles30))]
 #[test]
 fn program_binary_reload() {
     let display = support::build_display();
 
-    let program = safegl::Program::from_source(
+    let program = support::program_from_legacy(
         &display,
         "
             #version 110
@@ -318,12 +305,12 @@ fn program_binary_reload() {
                 gl_FragColor = vec4(vColor, 1.0);
             }
         ",
-        None,
     )
     .unwrap();
 
     let binary = match program.get_binary() {
-        Err(_) => return,
+        Err(safegl::program::GetBinaryError::NotSupported) => return,
+        Err(e) => panic!("{:?}", e),
         Ok(bin) => bin,
     };
 
@@ -332,12 +319,13 @@ fn program_binary_reload() {
     display.assert_no_error(None);
 }
 
+#[cfg(any(safegl_gl41, safegl_gles30))]
 #[test]
 fn program_binary_working() {
     let display = support::build_display();
     let (vb, ib) = support::build_rectangle_vb_ib(&display);
 
-    let program_src = safegl::Program::from_source(
+    let program_src = support::program_from_legacy(
         &display,
         "
             #version 110
@@ -355,15 +343,18 @@ fn program_binary_working() {
                 gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);
             }
         ",
-        None,
     )
     .unwrap();
 
     let binary = match program_src.get_binary() {
-        Err(_) => return,
+        Err(safegl::program::GetBinaryError::NotSupported) => return,
+        Err(e) => panic!("{:?}", e),
         Ok(bin) => bin,
     };
 
+    if !display.is_glsl_version_supported(&safegl::Version(safegl::Api::GlEs, 3, 0)) {
+        return;
+    }
     let program = safegl::Program::new(&display, binary).unwrap();
 
     let output = support::build_renderable_texture(&display);
@@ -373,7 +364,7 @@ fn program_binary_working() {
         .draw(&vb, &ib, &program, &uniform! {}, &Default::default())
         .unwrap();
 
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = output.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = output.read().unwrap();
     for row in data.iter() {
         for pixel in row.iter() {
             assert_eq!(pixel, &(255, 0, 0, 255));
@@ -407,10 +398,10 @@ fn get_transform_feedback_varyings() {
     } else {
         (
             "
-            #version 110
+            #version 330
 
-            varying vec2 normal;
-            varying float color;
+            out vec2 normal;
+            out float color;
 
             void main() {
                 normal = vec2(0.0, 0.0);
@@ -420,7 +411,7 @@ fn get_transform_feedback_varyings() {
             }
         ",
             "
-            #version 130
+            #version 330
 
             out vec4 color;
 
@@ -437,6 +428,7 @@ fn get_transform_feedback_varyings() {
         geometry_shader: None,
         outputs_srgb: false,
         uses_point_size: false,
+        locations: Default::default(),
 
         vertex_shader,
         fragment_shader,
@@ -449,7 +441,6 @@ fn get_transform_feedback_varyings() {
 
     let program = match safegl::Program::new(&display, source) {
         Ok(p) => p,
-        Err(safegl::program::ProgramCreationError::TransformFeedbackNotSupported) => return,
         Err(e) => panic!("{:?}", e),
     };
 
@@ -487,10 +478,107 @@ fn get_transform_feedback_varyings() {
 }
 
 #[test]
+fn get_transform_feedback_skipped_components_and_buffers() {
+    let display = support::build_display();
+
+    // `gl_SkipComponents` and `gl_NextBuffer` are desktop OpenGL 4.0 names
+    if support::is_gles(&display) {
+        return;
+    }
+
+    let source = safegl::program::ProgramCreationInput::SourceCode {
+        tessellation_control_shader: None,
+        tessellation_evaluation_shader: None,
+        geometry_shader: None,
+        outputs_srgb: false,
+        uses_point_size: false,
+        locations: Default::default(),
+
+        vertex_shader: "
+            #version 400
+
+            out vec2 normal;
+            out float color;
+            out vec4 tangent;
+
+            void main() {
+                normal = vec2(0.0, 0.0);
+                color = 5.0;
+                tangent = vec4(1.0);
+                gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+            }
+        ",
+        fragment_shader: "
+            #version 400
+
+            out vec4 color;
+
+            void main() {
+                color = vec4(1.0, 1.0, 1.0, 1.0);
+            }
+        ",
+
+        transform_feedback_varyings: Some((
+            [
+                "normal",
+                "gl_SkipComponents2",
+                "color",
+                "gl_NextBuffer",
+                "gl_SkipComponents1",
+                "tangent",
+                "gl_SkipComponents3",
+            ]
+            .iter()
+            .map(|name| name.to_string())
+            .collect(),
+            safegl::program::TransformFeedbackMode::Interleaved,
+        )),
+    };
+
+    let program = safegl::Program::new(&display, source).unwrap();
+
+    assert_eq!(
+        program.get_transform_feedback_buffers(),
+        &[
+            safegl::program::TransformFeedbackBuffer {
+                id: 0,
+                stride: (2 + 2 + 1) * 4,
+                elements: vec![
+                    safegl::program::TransformFeedbackVarying {
+                        name: "normal".to_string(),
+                        offset: 0,
+                        size: 2 * 4,
+                        ty: safegl::vertex::AttributeType::F32F32,
+                    },
+                    safegl::program::TransformFeedbackVarying {
+                        name: "color".to_string(),
+                        offset: (2 + 2) * 4,
+                        size: 4,
+                        ty: safegl::vertex::AttributeType::F32,
+                    },
+                ]
+            },
+            safegl::program::TransformFeedbackBuffer {
+                id: 1,
+                stride: (1 + 4 + 3) * 4,
+                elements: vec![safegl::program::TransformFeedbackVarying {
+                    name: "tangent".to_string(),
+                    offset: 4,
+                    size: 4 * 4,
+                    ty: safegl::vertex::AttributeType::F32F32F32F32,
+                }]
+            },
+        ]
+    );
+
+    display.assert_no_error(None);
+}
+
+#[test]
 fn get_output_primitives_simple() {
     let display = support::build_display();
 
-    let program = safegl::Program::from_source(
+    let program = support::program_from_legacy(
         &display,
         "
             #version 110
@@ -506,14 +594,9 @@ fn get_output_primitives_simple() {
                 gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0);
             }
         ",
-        None,
     );
 
-    // ignoring test in case of compilation error
-    let program = match program {
-        Ok(p) => p,
-        Err(_) => return,
-    };
+    let program = program.unwrap();
 
     assert!(program.get_output_primitives().is_none());
     display.assert_no_error(None);
@@ -521,11 +604,14 @@ fn get_output_primitives_simple() {
 
 // TODO: add tests for get_output_primitives with geometry shader, TES, and both
 
-#[cfg(feature = "gl46")]
+#[cfg(any(safegl_gl43, safegl_gles31))]
 #[test]
 fn ssbos() {
     let display = support::build_display();
 
+    if !display.is_glsl_version_supported(&safegl::Version(safegl::Api::Gl, 4, 3)) {
+        return;
+    }
     let program = safegl::Program::from_source(
         &display,
         "
@@ -541,7 +627,7 @@ fn ssbos() {
             }
         ",
         "
-            #version 130
+            #version 330
 
             out vec4 color;
 
@@ -552,11 +638,7 @@ fn ssbos() {
         None,
     );
 
-    // ignoring test in case of compilation error (version may not be supported)
-    let program = match program {
-        Ok(p) => p,
-        Err(_) => return,
-    };
+    let program = program.unwrap();
 
     let blocks = program.get_shader_storage_blocks();
 
@@ -588,9 +670,11 @@ fn ssbos() {
         if let safegl::program::BlockLayout::Array {
             ref content,
             length,
+            stride,
         } = members[0].1
         {
             assert_eq!(length, 12);
+            assert!(stride >= 4);
             if let safegl::program::BlockLayout::BasicType {
                 ty,
                 offset_in_buffer,
@@ -615,11 +699,14 @@ fn ssbos() {
 fn complex_layout() {
     let display = support::build_display();
 
+    if !display.is_glsl_version_supported(&safegl::Version(safegl::Api::Gl, 3, 3)) {
+        return;
+    }
     let program = safegl::Program::from_source(
         &display,
         "
             #version 330
-            uniform layout(std140);
+            layout(std140) uniform;
 
             struct Foo {
                 ivec3 a[3];
@@ -638,7 +725,7 @@ fn complex_layout() {
             }
         ",
         "
-            #version 130
+            #version 330
 
             out vec4 color;
 
@@ -649,11 +736,7 @@ fn complex_layout() {
         None,
     );
 
-    // ignoring test in case of compilation error (version may not be supported)
-    let program = match program {
-        Ok(p) => p,
-        Err(_) => return,
-    };
+    let program = program.unwrap();
 
     let blocks = program.get_uniform_blocks();
 
@@ -679,9 +762,11 @@ fn complex_layout() {
             if let safegl::program::BlockLayout::Array {
                 ref content,
                 length,
+                stride,
             } = members[0].1
             {
                 assert_eq!(length, 3);
+                assert_eq!(stride, 16);
                 if let safegl::program::BlockLayout::BasicType { ty, .. } = **content {
                     assert_eq!(ty, safegl::uniforms::UniformType::IntVec3);
                     //assert_eq!(offset_in_buffer, 4 * 3);      // TODO: sort offsets out
@@ -705,9 +790,11 @@ fn complex_layout() {
         if let safegl::program::BlockLayout::Array {
             ref content,
             length,
+            stride,
         } = members[1].1
         {
             assert_eq!(length, 12);
+            assert_eq!(stride, 16);
             if let safegl::program::BlockLayout::BasicType { ty, .. } = **content {
                 assert_eq!(ty, safegl::uniforms::UniformType::Float);
                 //assert_eq!(offset_in_buffer, 4 * 3);      // TODO: sort offsets out
@@ -722,9 +809,11 @@ fn complex_layout() {
         if let safegl::program::BlockLayout::Array {
             ref content,
             length,
+            stride,
         } = members[2].1
         {
             assert_eq!(length, 2);
+            assert_eq!(stride, 64);
 
             if let safegl::program::BlockLayout::Struct { ref members } = **content {
                 assert_eq!(members.len(), 2);
@@ -735,9 +824,11 @@ fn complex_layout() {
                 if let safegl::program::BlockLayout::Array {
                     ref content,
                     length,
+                    stride,
                 } = members[0].1
                 {
                     assert_eq!(length, 3);
+                    assert_eq!(stride, 16);
                     if let safegl::program::BlockLayout::BasicType { ty, .. } = **content {
                         assert_eq!(ty, safegl::uniforms::UniformType::IntVec3);
                         //assert!(offset_in_buffer >= 4 * 3);       // TODO: sort offsets out
@@ -774,23 +865,25 @@ fn complex_layout() {
     display.assert_no_error(None);
 }
 
-#[cfg(feature = "gl46")]
+#[cfg(any(safegl_gl43, safegl_gles31))]
 #[test]
 fn unsized_array() {
     let display = support::build_display();
 
+    if !display.is_glsl_version_supported(&safegl::Version(safegl::Api::Gl, 4, 3)) {
+        return;
+    }
     let program = safegl::Program::from_source(
         &display,
         "
             #version 430
 
-            layout(std140)
             struct Foo {
                 ivec3 a[3];
                 int b;
             };
 
-            buffer MyBlock {
+            layout(std140) buffer MyBlock {
                 vec3 position;
                 Foo foo[1];
                 Foo bar[];
@@ -812,11 +905,7 @@ fn unsized_array() {
         None,
     );
 
-    // ignoring test in case of compilation error (version may not be supported)
-    let program = match program {
-        Ok(p) => p,
-        Err(_) => return,
-    };
+    let program = program.unwrap();
 
     let blocks = program.get_shader_storage_blocks();
 
@@ -847,6 +936,7 @@ fn unsized_array() {
                                             offset_in_buffer: 16,
                                         }),
                                         length: 3,
+                                        stride: 16,
                                     }
                                 ),
                                 (
@@ -859,6 +949,7 @@ fn unsized_array() {
                             ],
                         }),
                         length: 1,
+                        stride: 64,
                     }
                 ),
                 (
@@ -874,6 +965,7 @@ fn unsized_array() {
                                             offset_in_buffer: 80,
                                         }),
                                         length: 3,
+                                        stride: 16,
                                     }
                                 ),
                                 (
@@ -884,7 +976,8 @@ fn unsized_array() {
                                     }
                                 ),
                             ],
-                        })
+                        }),
+                        stride: 64,
                     }
                 ),
             ]
@@ -898,12 +991,14 @@ fn unsized_array() {
 fn array_layout_offsets() {
     let display = support::build_display();
 
+    if !display.is_glsl_version_supported(&safegl::Version(safegl::Api::Gl, 3, 3)) {
+        return;
+    }
     let program = safegl::Program::from_source(
         &display,
         "
             #version 330
 
-            layout(std140)
             struct Foo {
                 vec2 pos;
                 vec2 dir;
@@ -931,11 +1026,7 @@ fn array_layout_offsets() {
         None,
     );
 
-    // ignoring test in case of compilation error (version may not be supported)
-    let program = match program {
-        Ok(p) => p,
-        Err(_) => return,
-    };
+    let program = program.unwrap();
 
     let blocks = program.get_uniform_blocks();
 
@@ -974,10 +1065,106 @@ fn array_layout_offsets() {
                         ],
                     }),
                     length: 256,
+                    stride: 32,
                 }
             ),]
         }
     );
+
+    display.assert_no_error(None);
+}
+
+#[cfg(any(safegl_gl41, safegl_gles30))]
+#[test]
+fn precision_of_shaders() {
+    use safegl::program::{PrecisionQualifier, ShaderType};
+
+    let display = support::build_display();
+
+    let highp = match display
+        .shader_precision_format(ShaderType::Fragment, PrecisionQualifier::HighFloat)
+    {
+        Some(highp) => highp,
+        None => {
+            use safegl::CapabilitiesSource;
+            assert!(!support::is_gles(&display));
+            assert!(!display.get_extensions().gl_arb_es2_compatibility);
+            return;
+        }
+    };
+    // the highp floats of the fragment shaders of OpenGL ES 3.0 are 32-bit floats
+    assert!(highp.range.0 >= 126 && highp.range.1 >= 127);
+    assert!(highp.precision >= 23);
+
+    let int = display
+        .shader_precision_format(ShaderType::Vertex, PrecisionQualifier::HighInt)
+        .unwrap();
+    assert!(int.range.1 >= 30);
+    assert_eq!(int.precision, 0);
+
+    assert_eq!(
+        display.shader_precision_format(ShaderType::Compute, PrecisionQualifier::HighFloat),
+        None
+    );
+
+    display.assert_no_error(None);
+}
+
+/// Every qualifier of the vertex and fragment shaders has at least the precision of OpenGL ES 3.0,
+/// whose `mediump` and `lowp` are less precise on mobile GPUs than on desktop drivers, which
+/// compute them as `highp`. The formats are printed, for the runs on devices
+/// (`--nocapture`).
+#[cfg(any(safegl_gl41, safegl_gles30))]
+#[test]
+fn precision_of_every_qualifier() {
+    use safegl::program::{PrecisionQualifier as Q, ShaderType};
+
+    let display = support::build_display();
+    // the minimum range and precision of each qualifier in OpenGL ES 3.0
+    let minimums = [
+        (Q::HighFloat, (126, 127), 23),
+        (Q::MediumFloat, (14, 14), 10),
+        (Q::LowFloat, (1, 1), 8),
+        (Q::HighInt, (31, 30), 0),
+        (Q::MediumInt, (15, 14), 0),
+        (Q::LowInt, (8, 7), 0),
+    ];
+    for shader in [ShaderType::Vertex, ShaderType::Fragment] {
+        for (qualifier, range, precision) in minimums {
+            let Some(format) = display.shader_precision_format(shader, qualifier) else {
+                return;
+            };
+            eprintln!("{shader:?} {qualifier:?}: {format:?}");
+            assert!(
+                format.range.0 >= range.0 && format.range.1 >= range.1,
+                "{shader:?} {qualifier:?}: {format:?}"
+            );
+            assert!(format.precision >= precision, "{shader:?} {qualifier:?}: {format:?}");
+        }
+    }
+    display.assert_no_error(None);
+}
+
+/// Programs are linked with `GL_PROGRAM_BINARY_RETRIEVABLE_HINT`, so that their binaries can be
+/// retrieved on every driver.
+#[cfg(any(safegl_gl41, safegl_gles30))]
+#[test]
+fn programs_are_linked_with_the_binary_hint() {
+    use safegl::glow::HasContext;
+    use safegl::GlObject;
+
+    let display = support::build_display();
+    if !safegl::program::is_binary_supported(&display) {
+        return;
+    }
+    let (_, _, program) = support::build_fullscreen_red_pipeline(&display);
+    let hint = unsafe {
+        display.glow_context().get_program_parameter_i32(
+            program.get_id(),
+            safegl::glow::PROGRAM_BINARY_RETRIEVABLE_HINT,
+        )
+    };
+    assert_eq!(hint, 1);
 
     display.assert_no_error(None);
 }

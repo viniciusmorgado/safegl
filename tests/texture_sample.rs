@@ -5,6 +5,9 @@ use safegl::Surface;
 
 mod support;
 
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 macro_rules! texture_sample_test {
     ($test_name:ident, $tex_ty:ident, $sampler_ty:expr, $fun:expr, $coords:expr, $data:expr) => {
         #[test]
@@ -21,7 +24,7 @@ macro_rules! texture_sample_test {
             )
             .unwrap();
 
-            let program = safegl::Program::from_source(
+            let program = support::program_from_legacy(
                 &display,
                 "
                     #version 110
@@ -36,15 +39,14 @@ macro_rules! texture_sample_test {
                     "
                     #version 110
 
-                    uniform {} texture;
+                    uniform {} tex;
 
                     void main() {{
-                        gl_FragColor = {}(texture, {});
+                        gl_FragColor = {}(tex, {});
                     }}
                 ",
                     $sampler_ty, $fun, $coords
                 ),
-                None,
             )
             .unwrap();
 
@@ -56,12 +58,12 @@ macro_rules! texture_sample_test {
                     &vb,
                     &ib,
                     &program,
-                    &uniform! { texture: &texture },
+                    &uniform! { tex: &texture },
                     &Default::default(),
                 )
                 .unwrap();
 
-            let data: Vec<Vec<(u8, u8, u8, u8)>> = output.read();
+            let data: Vec<Vec<(u8, u8, u8, u8)>> = output.read().unwrap();
             for row in data.iter() {
                 for pixel in row.iter() {
                     assert_eq!(pixel, &(255, 0, 0, 255));
@@ -97,7 +99,7 @@ texture_sample_test!(
     ]
 );
 
-#[cfg(feature = "gl46")]
+#[cfg(safegl_desktop)]
 #[test]
 fn bindless_texture() {
     let display = support::build_display();
@@ -114,7 +116,7 @@ fn bindless_texture() {
 
     let texture = match texture.resident() {
         Ok(t) => t,
-        Err(_) => return,
+        Err(safegl::texture::BindlessTexturesNotSupportedError) => return,
     };
 
     // if bindless textures are supported, we can call .unwrap() and expect that everything
@@ -151,7 +153,7 @@ fn bindless_texture() {
 
     let buffer = safegl::uniforms::UniformBuffer::new(
         &display,
-        safegl::texture::TextureHandle::new(&texture, &Default::default()),
+        safegl::texture::TextureHandle::new(&texture, &Default::default()).unwrap(),
     )
     .unwrap();
 
@@ -168,7 +170,7 @@ fn bindless_texture() {
         )
         .unwrap();
 
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = output.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = output.read().unwrap();
     for row in data.iter() {
         for pixel in row.iter() {
             assert_eq!(pixel, &(255, 0, 0, 255));

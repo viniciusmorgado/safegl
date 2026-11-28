@@ -1,4 +1,4 @@
-#![cfg(feature = "gl46")]
+#![cfg(any(safegl_gl46, safegl_webgl))]
 
 #[macro_use]
 extern crate safegl;
@@ -10,6 +10,9 @@ use safegl::texture::DepthFormat;
 use safegl::{DrawError, Surface, Texture2d};
 
 mod support;
+
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
 
 const SIZE: u32 = 16;
 
@@ -28,7 +31,7 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    fn new(display: &safegl::Display<safegl::glutin::surface::WindowSurface>) -> Pipeline {
+    fn new(display: &support::Backend) -> Pipeline {
         let vertices = safegl::VertexBuffer::new(
             display,
             &[
@@ -145,7 +148,7 @@ fn draw_offset_quad(clamp: f32) -> Result<(u8, u8, u8, u8), DrawError> {
     drop(target);
 
     display.assert_no_error(None);
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = color.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = color.read().unwrap();
     Ok(data[SIZE as usize / 2][SIZE as usize / 2])
 }
 

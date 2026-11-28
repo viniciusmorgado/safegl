@@ -1,25 +1,36 @@
-//! Operations on whole images of textures: clearing, copying, and the texture barrier.
-//!
-//! These need OpenGL 4.3 to 4.5, or the matching extensions, and are only compiled with the
-//! `gl46` feature.
+//! Operations on whole images of textures: copying (OpenGL 4.3, OpenGL ES 3.2), invalidating
+//! (OpenGL 4.3), clearing (OpenGL 4.4) and the texture barrier (OpenGL 4.5), compiled from these
+//! levels.
 
 use std::error::Error;
 use std::fmt;
+#[cfg(safegl_gl44)]
 use std::os::raw::c_void;
+use std::rc::Rc;
 
 use glow::HasContext;
 
+#[cfg(safegl_gl45)]
 use crate::backend::Facade;
 use crate::context::CommandContext;
 use crate::framebuffer::RenderBufferAny;
 use crate::gl;
+#[cfg(safegl_gl43)]
+use crate::handles::RawName;
+#[cfg(safegl_gl44)]
 use crate::image_format::{ClientFormat, TextureFormat, TextureFormatRequest};
-use crate::texture::{Dimensions, PixelValue, TextureAny, TextureAnyMipmap, TextureKind};
+use crate::image_format::{ClientFormatAny, CompressedFormat, CompressedSrgbFormat};
+use crate::texture::any::{fits, image_extent};
+use crate::texture::TextureAnyMipmap;
+#[cfg(safegl_gl44)]
+use crate::texture::{PixelValue, TextureAny, TextureKind};
 use crate::version::{Api, Version};
 use crate::{CapabilitiesSource, ContextExt, GlObject, TextureAccess, TextureExt};
 
 /// Error that can happen when clearing a texture.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg(safegl_gl44)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl44)))]
 pub enum ClearTextureError {
     /// Clearing textures needs OpenGL 4.4, `GL_ARB_clear_texture` or `GL_EXT_clear_texture`.
     NotSupported,
@@ -33,6 +44,7 @@ pub enum ClearTextureError {
     OutOfBounds,
 }
 
+#[cfg(safegl_gl44)]
 impl fmt::Display for ClearTextureError {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.write_str(match self {
@@ -45,6 +57,7 @@ impl fmt::Display for ClearTextureError {
     }
 }
 
+#[cfg(safegl_gl44)]
 impl Error for ClearTextureError {}
 
 /// Error that can happen when copying between images.
@@ -72,6 +85,10 @@ pub enum CopyImageError {
 
     /// The source and the destination are the same image, and the regions overlap.
     OverlappingRegions,
+
+    /// The destination belongs to another context than the source. OpenGL objects can only be
+    /// used with the context that created them.
+    ContextMismatch,
 }
 
 impl fmt::Display for CopyImageError {
@@ -91,6 +108,9 @@ impl fmt::Display for CopyImageError {
             CopyImageError::OverlappingRegions => {
                 "The source and destination regions of the same image overlap"
             }
+            CopyImageError::ContextMismatch => {
+                "The destination belongs to another context than the source"
+            }
         })
     }
 }
@@ -99,42 +119,21 @@ impl Error for CopyImageError {}
 
 /// The texture barrier isn't supported by the backend.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg(safegl_gl45)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl45)))]
 pub struct TextureBarrierNotSupportedError;
 
+#[cfg(safegl_gl45)]
 impl fmt::Display for TextureBarrierNotSupportedError {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.write_str("The texture barrier is not supported by the backend")
     }
 }
 
+#[cfg(safegl_gl45)]
 impl Error for TextureBarrierNotSupportedError {}
 
-/// Size of a mipmap as `glClearTexSubImage` and `glCopyImageSubData` address it: the layers of
-/// array textures and the faces of cubemaps count along the last used dimension.
-fn image_extent(mipmap: &TextureAnyMipmap<'_>) -> (u32, u32, u32) {
-    let width = mipmap.get_width();
-    let height = mipmap.get_height().unwrap_or(1);
-    match mipmap.get_texture().dimensions() {
-        Dimensions::Texture1dArray { array_size, .. } => (width, array_size, 1),
-        Dimensions::Texture2dArray { array_size, .. }
-        | Dimensions::Texture2dMultisampleArray { array_size, .. } => (width, height, array_size),
-        Dimensions::Texture3d { .. } => (width, height, mipmap.get_depth().unwrap_or(1)),
-        Dimensions::Cubemap { .. } => (width, height, 6),
-        Dimensions::CubemapArray { array_size, .. } => (width, height, array_size * 6),
-        _ => (width, height, 1),
-    }
-}
-
-/// Whether the box at `offset` of `size` fits in `extent`.
-fn fits(offset: (u32, u32, u32), size: (u32, u32, u32), extent: (u32, u32, u32)) -> bool {
-    let fits = |offset: u32, size: u32, extent: u32| {
-        offset.checked_add(size).is_some_and(|end| end <= extent)
-    };
-    fits(offset.0, size.0, extent.0)
-        && fits(offset.1, size.1, extent.1)
-        && fits(offset.2, size.2, extent.2)
-}
-
+#[cfg(safegl_gl44)]
 fn is_compressed_request(format: TextureFormatRequest) -> bool {
     matches!(
         format,
@@ -147,6 +146,7 @@ fn is_compressed_request(format: TextureFormatRequest) -> bool {
 
 /// The `format` and `type` arguments of `glClearTexImage` for a value of `client` written to a
 /// texture of `kind`, or `None` if they don't match.
+#[cfg(safegl_gl44)]
 fn clear_format(
     kind: TextureKind,
     client: ClientFormat,
@@ -207,6 +207,8 @@ fn clear_format(
 
 /// Returns true if textures can be cleared with `TextureAnyMipmap::clear`: OpenGL 4.4,
 /// `GL_ARB_clear_texture`, or `GL_EXT_clear_texture` on OpenGL ES.
+#[cfg(safegl_gl44)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl44)))]
 pub fn is_clear_texture_supported<C>(context: &C) -> bool
 where
     C: ?Sized + CapabilitiesSource,
@@ -216,18 +218,95 @@ where
         || context.get_extensions().gl_ext_clear_texture
 }
 
-/// Returns true if images can be copied with `copy_image`: OpenGL 4.3, OpenGL ES 3.2 or
-/// `GL_ARB_copy_image`.
+/// Returns true if textures can be invalidated: OpenGL 4.3 or `GL_ARB_invalidate_subdata`.
+#[cfg(safegl_gl43)]
+fn is_invalidate_supported(ctxt: &CommandContext<'_>) -> bool {
+    ctxt.version >= &Version(Api::Gl, 4, 3) || ctxt.extensions.gl_arb_invalidate_subdata
+}
+
+/// A region isn't inside its mipmap level.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg(safegl_gl43)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl43)))]
+pub struct RegionOutOfBoundsError;
+
+#[cfg(safegl_gl43)]
+impl fmt::Display for RegionOutOfBoundsError {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.write_str("The region isn't inside its mipmap level")
+    }
+}
+
+#[cfg(safegl_gl43)]
+impl Error for RegionOutOfBoundsError {}
+
+/// Returns true if images can be copied with `copy_image`: OpenGL 4.3, OpenGL ES 3.2,
+/// `GL_ARB_copy_image`, or `GL_EXT_copy_image` or `GL_OES_copy_image` on OpenGL ES 3.0 and 3.1.
 pub fn is_copy_image_supported<C>(context: &C) -> bool
 where
     C: ?Sized + CapabilitiesSource,
 {
+    let extensions = context.get_extensions();
     context.get_version() >= &Version(Api::Gl, 4, 3)
         || context.get_version() >= &Version(Api::GlEs, 3, 2)
-        || context.get_extensions().gl_arb_copy_image
+        || extensions.gl_arb_copy_image
+        || extensions.gl_ext_copy_image
+        || extensions.gl_oes_copy_image
 }
 
 impl<'a> TextureAnyMipmap<'a> {
+    /// Discards the content of this mipmap level (`glInvalidateTexImage`), like
+    /// `SimpleFrameBuffer::invalidate` for framebuffers: the GPU doesn't have to keep it, and
+    /// it is undefined until it is written again. A typical use is an intermediate target once it
+    /// has been read.
+    ///
+    /// This is only a hint: it does nothing without OpenGL 4.3 or `GL_ARB_invalidate_subdata`.
+    #[cfg(safegl_gl43)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl43)))]
+    pub fn invalidate(&self) {
+        let texture = self.get_texture();
+        let ctxt = texture.get_context().make_current();
+        if is_invalidate_supported(&ctxt) {
+            unsafe {
+                ctxt.extra
+                    .InvalidateTexImage(texture.get_id().raw_name(), self.get_level() as i32)
+            };
+        }
+    }
+
+    /// Discards the content of a box of this mipmap level (`glInvalidateTexSubImage`). `offset`
+    /// and `size` are in texels and address layers and faces like `clear_region`.
+    ///
+    /// Returns an error if the box isn't inside the level. Like `invalidate`, this is only a hint.
+    #[cfg(safegl_gl43)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl43)))]
+    pub fn invalidate_region(
+        &self,
+        offset: (u32, u32, u32),
+        size: (u32, u32, u32),
+    ) -> Result<(), RegionOutOfBoundsError> {
+        if !fits(offset, size, image_extent(self)) {
+            return Err(RegionOutOfBoundsError);
+        }
+        let texture = self.get_texture();
+        let ctxt = texture.get_context().make_current();
+        if is_invalidate_supported(&ctxt) {
+            unsafe {
+                ctxt.extra.InvalidateTexSubImage(
+                    texture.get_id().raw_name(),
+                    self.get_level() as i32,
+                    offset.0 as i32,
+                    offset.1 as i32,
+                    offset.2 as i32,
+                    size.0 as i32,
+                    size.1 as i32,
+                    size.2 as i32,
+                )
+            };
+        }
+        Ok(())
+    }
+
     /// Sets every texel of this mipmap level to `value` (`glClearTexImage`), without going
     /// through a framebuffer. All the layers of array textures and faces of cubemaps are
     /// cleared.
@@ -243,6 +322,8 @@ impl<'a> TextureAnyMipmap<'a> {
     ///
     /// Needs OpenGL 4.4, `GL_ARB_clear_texture` or `GL_EXT_clear_texture` (see
     /// `is_clear_texture_supported`).
+    #[cfg(safegl_gl44)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl44)))]
     pub fn clear<P: PixelValue>(&self, value: P) -> Result<(), ClearTextureError> {
         self.clear_region((0, 0, 0), image_extent(self), value)
     }
@@ -254,6 +335,8 @@ impl<'a> TextureAnyMipmap<'a> {
     /// the order of `CubeLayer`) and `6 * layer + face` for cubemap arrays.
     ///
     /// See `clear` for the values and the requirements.
+    #[cfg(safegl_gl44)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl44)))]
     pub fn clear_region<P: PixelValue>(
         &self,
         offset: (u32, u32, u32),
@@ -282,6 +365,8 @@ impl<'a> TextureAnyMipmap<'a> {
     /// `stencil` (`glClearTexImage`).
     ///
     /// See `clear` for the requirements.
+    #[cfg(safegl_gl44)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl44)))]
     pub fn clear_depth_stencil(&self, depth: f32, stencil: u8) -> Result<(), ClearTextureError> {
         let texture = self.get_texture();
         if texture.kind() != TextureKind::DepthStencil {
@@ -318,6 +403,7 @@ impl<'a> TextureAnyMipmap<'a> {
 }
 
 /// Clears a box of a mipmap of `texture`, given as offset and size, or the whole mipmap.
+#[cfg(safegl_gl44)]
 unsafe fn clear<P>(
     texture: &TextureAny,
     level: u32,
@@ -416,9 +502,10 @@ impl_copy_image_target_for_render_buffer!(
 enum CopyClass {
     /// An uncompressed color format with texels of this many bits.
     Uncompressed(u32),
-    /// A compressed format with 4x4 blocks of this many bytes, and the formats it is
+    /// A compressed format with blocks of this many texels and bytes, and the formats it is
     /// compatible with (the internal format of its non-sRGB variant).
     Compressed {
+        block: (u32, u32),
         block_bytes: u32,
         family: gl::types::GLenum,
     },
@@ -464,9 +551,26 @@ fn compressed_class(internal_format: gl::types::GLenum) -> Option<CopyClass> {
         gl::COMPRESSED_SIGNED_R11_EAC => (8, gl::COMPRESSED_SIGNED_R11_EAC),
         gl::COMPRESSED_RG11_EAC => (16, gl::COMPRESSED_RG11_EAC),
         gl::COMPRESSED_SIGNED_RG11_EAC => (16, gl::COMPRESSED_SIGNED_RG11_EAC),
-        _ => return None,
+        // ASTC, of any block size, whose sRGB variant has the same blocks
+        format => {
+            let (block_width, block_height, block_bytes) =
+                ClientFormatAny::from_internal_compressed_format(format)?.block_size()?;
+            let family = match ClientFormatAny::from_internal_compressed_format(format)? {
+                ClientFormatAny::CompressedFormat(CompressedFormat::Astc(size))
+                | ClientFormatAny::CompressedSrgbFormat(CompressedSrgbFormat::Astc(size)) => {
+                    CompressedFormat::Astc(size).to_glenum()
+                }
+                _ => return None,
+            };
+            return Some(CopyClass::Compressed {
+                block: (block_width, block_height),
+                block_bytes: block_bytes as u32,
+                family,
+            });
+        }
     };
     Some(CopyClass::Compressed {
+        block: (4, 4),
         block_bytes,
         family,
     })
@@ -486,6 +590,22 @@ struct CopyImage {
 impl CopyImage {
     unsafe fn new(ctxt: &mut CommandContext<'_>, image: CopyImageTarget<'_>) -> CopyImage {
         match image {
+            // OpenGL ES 3.0 can't query the levels of textures: the class comes from the
+            // format that SafeGL created the texture with
+            CopyImageTarget::Texture(mipmap)
+                if ctxt.version.0 == Api::GlEs && ctxt.version < &Version(Api::GlEs, 3, 1) =>
+            {
+                let texture = mipmap.get_texture();
+                CopyImage {
+                    name: texture.get_id().0.get(),
+                    target: texture.get_bind_point(),
+                    level: mipmap.get_level(),
+                    extent: image_extent(&mipmap),
+                    samples: texture.get_samples(),
+                    class: class_of_format(texture.created_format()),
+                }
+            }
+
             CopyImageTarget::Texture(mipmap) => {
                 let texture = mipmap.get_texture();
                 let level = mipmap.get_level();
@@ -592,6 +712,36 @@ fn copy_class(
     }
 }
 
+/// The class of a sized internal format, or of an unsized one with bytes, for the contexts
+/// that can't query the formats of textures: `None` for the formats that SafeGL doesn't know,
+/// such as the one of a texture it didn't create.
+fn class_of_format(internal_format: gl::types::GLenum) -> Option<CopyClass> {
+    let bits = match internal_format {
+        gl::R8 | gl::R8_SNORM | gl::R8I | gl::R8UI | gl::RED | gl::SR8_EXT => 8,
+        gl::RG8 | gl::RG8_SNORM | gl::RG8I | gl::RG8UI | gl::R16F | gl::R16I | gl::R16UI
+        | gl::R16 | gl::R16_SNORM | gl::RGB565 | gl::RGBA4 | gl::RGB5_A1 | gl::RG
+        | gl::SRG8_EXT => 16,
+        gl::RGB8 | gl::SRGB8 | gl::RGB8_SNORM | gl::RGB8I | gl::RGB8UI | gl::RGB => 24,
+        gl::RGBA8 | gl::SRGB8_ALPHA8 | gl::RGBA8_SNORM | gl::RGBA8I | gl::RGBA8UI
+        | gl::RGB10_A2 | gl::RGB10_A2UI | gl::R11F_G11F_B10F | gl::RGB9_E5 | gl::RG16F
+        | gl::RG16I | gl::RG16UI | gl::RG16 | gl::RG16_SNORM | gl::R32F | gl::R32I
+        | gl::R32UI | gl::RGBA => 32,
+        gl::RGB16F | gl::RGB16I | gl::RGB16UI | gl::RGB16 | gl::RGB16_SNORM => 48,
+        gl::RGBA16F | gl::RGBA16I | gl::RGBA16UI | gl::RGBA16 | gl::RGBA16_SNORM | gl::RG32F
+        | gl::RG32I | gl::RG32UI => 64,
+        gl::RGB32F | gl::RGB32I | gl::RGB32UI => 96,
+        gl::RGBA32F | gl::RGBA32I | gl::RGBA32UI => 128,
+        gl::DEPTH_COMPONENT16
+        | gl::DEPTH_COMPONENT24
+        | gl::DEPTH_COMPONENT32F
+        | gl::DEPTH24_STENCIL8
+        | gl::DEPTH32F_STENCIL8
+        | gl::STENCIL_INDEX8 => return Some(CopyClass::DepthStencil(internal_format)),
+        other => return compressed_class(other),
+    };
+    Some(CopyClass::Uncompressed(bits))
+}
+
 /// Copies a box of texels from one image to another (`glCopyImageSubData`), without going
 /// through a framebuffer and without any conversion: the bits of each texel are copied as
 /// they are.
@@ -629,10 +779,16 @@ pub fn copy_image<'a, 'b>(
 ) -> Result<(), CopyImageError> {
     let source = source.into();
     let destination = destination.into();
-    let context = match source {
+    let context_of = |target: &CopyImageTarget<'_>| match *target {
         CopyImageTarget::Texture(mipmap) => mipmap.get_texture().get_context().clone(),
         CopyImageTarget::RenderBuffer(render_buffer) => render_buffer.get_context().clone(),
     };
+    let context = context_of(&source);
+
+    // OpenGL objects can only be used with the context that created them
+    if !Rc::ptr_eq(&context, &context_of(&destination)) {
+        return Err(CopyImageError::ContextMismatch);
+    }
 
     let mut ctxt = context.make_current();
     if !is_copy_image_supported(&*context) {
@@ -655,18 +811,22 @@ pub fn copy_image<'a, 'b>(
         (Some(a), Some(b)) if a == b => size,
         (
             Some(CopyClass::Compressed {
+                block,
                 block_bytes,
                 family: _,
             }),
             Some(CopyClass::Uncompressed(bits)),
-        ) if block_bytes * 8 == bits => (size.0.div_ceil(4), size.1.div_ceil(4), size.2),
+        ) if block_bytes * 8 == bits => {
+            (size.0.div_ceil(block.0), size.1.div_ceil(block.1), size.2)
+        }
         (
             Some(CopyClass::Uncompressed(bits)),
             Some(CopyClass::Compressed {
+                block,
                 block_bytes,
                 family: _,
             }),
-        ) if block_bytes * 8 == bits => (size.0 * 4, size.1 * 4, size.2),
+        ) if block_bytes * 8 == bits => (size.0 * block.0, size.1 * block.1, size.2),
         _ => return Err(CopyImageError::IncompatibleFormats),
     };
 
@@ -698,8 +858,36 @@ pub fn copy_image<'a, 'b>(
         }
     }
 
+    // the entry point of the version, or of the extension on OpenGL ES below 3.2: names,
+    // targets and levels, then offsets and sizes
+    type Copy = unsafe fn(
+        &gl::Extra,
+        gl::types::GLuint,
+        gl::types::GLenum,
+        gl::types::GLint,
+        gl::types::GLint,
+        gl::types::GLint,
+        gl::types::GLint,
+        gl::types::GLuint,
+        gl::types::GLenum,
+        gl::types::GLint,
+        gl::types::GLint,
+        gl::types::GLint,
+        gl::types::GLint,
+        gl::types::GLsizei,
+        gl::types::GLsizei,
+        gl::types::GLsizei,
+    );
+    let copy: Copy = if ctxt.version.0 == Api::Gl || ctxt.version >= &Version(Api::GlEs, 3, 2) {
+        gl::Extra::CopyImageSubData
+    } else if ctxt.extensions.gl_ext_copy_image {
+        gl::Extra::CopyImageSubDataEXT
+    } else {
+        gl::Extra::CopyImageSubDataOES
+    };
     unsafe {
-        ctxt.extra.CopyImageSubData(
+        copy(
+            ctxt.extra,
             src.name,
             src.target,
             src.level as gl::types::GLint,
@@ -723,6 +911,8 @@ pub fn copy_image<'a, 'b>(
 
 /// Returns true if `texture_barrier` is supported: OpenGL 4.5, `GL_ARB_texture_barrier` or
 /// `GL_NV_texture_barrier`.
+#[cfg(safegl_gl45)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl45)))]
 pub fn is_texture_barrier_supported<C>(context: &C) -> bool
 where
     C: ?Sized + CapabilitiesSource,
@@ -747,6 +937,8 @@ where
 /// undefined.
 ///
 /// Needs OpenGL 4.5, `GL_ARB_texture_barrier` or `GL_NV_texture_barrier`.
+#[cfg(safegl_gl45)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl45)))]
 pub fn texture_barrier<F>(facade: &F) -> Result<(), TextureBarrierNotSupportedError>
 where
     F: ?Sized + Facade,

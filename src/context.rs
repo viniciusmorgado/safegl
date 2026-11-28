@@ -2,6 +2,7 @@
 
 use crate::gl;
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashMap;
@@ -10,9 +11,11 @@ use std::hash::BuildHasherDefault;
 use std::marker::PhantomData;
 use std::mem;
 use std::os::raw;
+use std::panic;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::thread;
 use std::str;
 
 use fnv::FnvHasher;
@@ -36,14 +39,34 @@ use crate::texture;
 use crate::uniforms;
 use crate::vertex_array_object;
 
-pub use self::capabilities::{Capabilities, Profile, ReleaseBehavior};
+pub use self::capabilities::GraphicsResetStatus;
+pub use self::capabilities::{Capabilities, ReleaseBehavior, ResetNotificationStrategy};
 pub use self::extensions::ExtensionsList;
+#[cfg(safegl_gl43)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl43)))]
+pub use self::format_info::{
+    ColorEncoding, ComponentType, FormatComponents, FormatInfo, FormatInfoNotSupportedError,
+    FormatSupport, FormatTarget, ImageCompatibility, ImageFormatClass, SimultaneousUse,
+    StageSupport, ViewClass,
+};
+#[cfg(any(safegl_gl43, safegl_gles30))]
+pub use self::debug_output::DebugGroup;
+#[cfg(any(safegl_gl43, safegl_gles30))]
+pub(crate) use self::debug_output::{apply_label, object_label, set_object_label};
+pub use self::limits::{Limits, ProvokingVertexConvention, QueryCounterBits, StageLimits};
 pub use self::state::GlState;
+pub(crate) use self::state::RecordingTransformFeedback;
 
 mod capabilities;
 mod extensions;
+#[cfg(safegl_gl43)]
+mod format_info;
+mod limits;
+#[cfg(any(safegl_gl43, safegl_gles30))]
+mod debug_output;
 mod restore;
 mod state;
+mod webgl;
 
 /// Stores the state and information required for SafeGL to execute commands. Most public SafeGL
 /// functions require passing a `Rc<Context>`.
@@ -53,6 +76,9 @@ pub struct Context {
 
     /// Contains the pointers to OpenGL functions.
     extra: gl::Extra,
+
+    /// The browser's WebGL 2 context, for the functions that glow doesn't have.
+    webgl: webgl::WebGl,
 
     /// The current state of the OpenGL state machine. Contains for example which buffer is bound
     /// to which bind point, whether depth testing is activated, etc.
@@ -77,7 +103,37 @@ pub struct Context {
     check_current_context: bool,
 
     /// The callback that is used by the debug output feature.
-    debug_callback: Option<debug::DebugCallback>,
+    debug_callback: RefCell<Option<debug::DebugCallback>>,
+
+    /// Whether a `Frame` is being drawn: there can only be one at a time, since they all draw
+    /// to the back buffer of the same window.
+    frame_in_progress: Cell<bool>,
+
+    /// The payload of a panic of the debug callback, which can't unwind through OpenGL: it is
+    /// resumed when the command that triggered the message returns.
+    debug_callback_panic: Cell<Option<Box<dyn Any + Send>>>,
+
+    /// Whether the debug messages are synchronous, to set up the debug output again when the
+    /// OpenGL context changes.
+    debug_output_synchronous: bool,
+
+    /// Whether the callback only reports messages of medium and high severity, so that the
+    /// driver doesn't need to generate the others.
+    debug_output_errors_only: bool,
+
+    /// Whether the debug messages go to the message log of the context instead of a callback.
+    debug_output_log: bool,
+
+    /// Whether the callback gets the errors of `glGetError` after each operation, on WebGL,
+    /// which has no debug output.
+    debug_output_polls_errors: bool,
+
+    /// The number of debug groups pushed by `push_debug_group` and not popped yet.
+    debug_group_depth: Cell<u32>,
+
+    /// Incremented when the OpenGL context changes, which loses the debug groups and the objects
+    /// that contexts don't share, such as transform feedback objects.
+    generation: Cell<u64>,
 
     /// Whether or not errors triggered by ARB_debug_output (and similar extensions) should be
     /// reported to the user when `DebugCallbackBehavior::DebugMessageOnError` is used. This must
@@ -101,9 +157,15 @@ pub struct Context {
         >,
     >,
 
+    /// The answers of `format_info`.
+    #[cfg(safegl_gl43)]
+    format_infos: RefCell<
+        HashMap<(FormatTarget, crate::image_format::TextureFormat), FormatInfo>,
+    >,
+
     /// List of texture handles that are resident. We need to call `MakeTextureHandleResidentARB`
     /// when rebuilding the context.
-    resident_texture_handles: RefCell<Vec<gl::types::GLuint64>>,
+    resident_texture_handles: RefCell<Vec<ResidentHandle>>,
 
     /// List of images handles that are resident. We need to call `MakeImageHandleResidentARB`
     /// when rebuilding the context.
@@ -111,12 +173,35 @@ pub struct Context {
 }
 
 /// This struct is a guard that is returned when you want to access the OpenGL backend.
+/// A bindless texture handle that a `ResidentTexture` made resident, with what draw commands
+/// check when it is the value of a sampler uniform.
+pub struct ResidentHandle {
+    /// The handle.
+    pub handle: gl::types::GLuint64,
+    /// The types of the samplers that can sample the texture.
+    pub sampler_types: &'static [crate::uniforms::UniformType],
+    /// Whether the sampler of the handle compares depths.
+    pub compares: bool,
+    /// The draw call that last wrote the texture through an image unit.
+    pub latest_shader_write: Rc<Cell<u64>>,
+}
+
 pub struct CommandContext<'a> {
+    /// The context that is current.
+    pub context: &'a Context,
+
     /// The glow context used to issue OpenGL calls.
     pub glow: &'a glow::Context,
 
     /// Source of OpenGL function pointers.
     pub extra: &'a gl::Extra,
+
+    /// The browser's WebGL 2 context, for the functions that glow doesn't have.
+    pub webgl: &'a webgl::WebGl,
+
+    /// The textures that the uniforms of the command sample, with the levels that they read,
+    /// from the first to the second included.
+    pub sampled_textures: Vec<(glow::Texture, (u32, u32))>,
 
     /// Refers to the state of the OpenGL backend. Maintained between multiple calls.
     /// **Must** be synchronized with the real state of the backend.
@@ -152,7 +237,7 @@ pub struct CommandContext<'a> {
     >,
 
     /// List of texture handles that need to be made resident.
-    pub resident_texture_handles: RefMut<'a, Vec<gl::types::GLuint64>>,
+    pub resident_texture_handles: RefMut<'a, Vec<ResidentHandle>>,
 
     /// List of image handles and their access that need to be made resident.
     pub resident_image_handles: RefMut<'a, Vec<(gl::types::GLuint64, gl::types::GLenum)>>,
@@ -161,6 +246,96 @@ pub struct CommandContext<'a> {
     // TODO: use this when possible
     //impl<'a, 'b> !Send for CommandContext<'a, 'b> {}
     marker: PhantomData<*mut u8>,
+}
+
+/// Calls `glPatchParameteri(GL_PATCH_VERTICES, ...)`, under the name of the version or the
+/// extension that has it. Tessellation must be supported.
+pub(crate) unsafe fn set_patch_vertices(
+    gl: (&glow::Context, &gl::Extra),
+    version: &Version,
+    extensions: &ExtensionsList,
+    value: gl::types::GLint,
+) {
+    if version.0 == Api::Gl || version >= &Version(Api::GlEs, 3, 2) {
+        gl.0.patch_parameter_i32(glow::PATCH_VERTICES, value);
+    } else if extensions.gl_oes_tessellation_shader {
+        gl.1.PatchParameteriOES(gl::PATCH_VERTICES, value);
+    } else {
+        gl.1.PatchParameteriEXT(gl::PATCH_VERTICES, value);
+    }
+}
+
+impl Context {
+    /// Returns the number of times that the OpenGL context changed (`rebuild`): the objects
+    /// that contexts don't share, created in a previous generation, are gone.
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    /// Marks the start of a `Frame`. Returns false if another one is in progress.
+    pub(crate) fn begin_frame(&self) -> bool {
+        !self.frame_in_progress.replace(true)
+    }
+
+    /// Marks the end of the current `Frame`.
+    pub(crate) fn end_frame(&self) {
+        self.frame_in_progress.set(false);
+    }
+}
+
+impl<'a> Drop for CommandContext<'a> {
+    fn drop(&mut self) {
+        if self.context.debug_output_polls_errors && !thread::panicking() {
+            self.report_polled_error();
+        }
+
+        // the debug callback panicked during the commands
+        if let Some(payload) = self.context.debug_callback_panic.take() {
+            if !thread::panicking() {
+                panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+impl<'a> CommandContext<'a> {
+    /// Returns true if `context` is the current context: OpenGL objects can only be used with
+    /// the context that created them.
+    #[inline]
+    pub fn owns(&self, context: &Context) -> bool {
+        std::ptr::eq(self.context, context)
+    }
+
+    /// Returns true if the context is known to be lost: its objects are gone, so they aren't
+    /// deleted, and in browsers the restored context would refuse them.
+    #[inline]
+    pub fn objects_lost(&self) -> bool {
+        self.state.lost_context
+    }
+
+    /// Gives the error that the operation raised, if any, to the debug callback, as a message
+    /// of high severity from the API: WebGL has no debug output. The error is kept for
+    /// `glGetError`, which `Context::assert_no_error` calls.
+    fn report_polled_error(&mut self) {
+        // `GL_CONTEXT_LOST_WEBGL` tells the loss of the context, which isn't an error
+        const CONTEXT_LOST_WEBGL: gl::types::GLenum = 0x9242;
+        let error = unsafe { self.glow.get_error() };
+        if error == gl::NO_ERROR || error == CONTEXT_LOST_WEBGL {
+            return;
+        }
+        if self.state.polled_error == gl::NO_ERROR {
+            self.state.polled_error = error;
+        }
+        let message = crate::gl_error_name(error);
+        let report = self.report_debug_output_errors.get();
+        if let Ok(mut callback) = self.context.debug_callback.try_borrow_mut() {
+            if let Some(callback) = callback.as_mut() {
+                let (source, ty) = (debug::Source::Api, debug::MessageType::Error);
+                callback(source, ty, debug::Severity::High, error, report, message);
+            }
+        }
+    }
 }
 
 impl Context {
@@ -195,9 +370,15 @@ impl Context {
 
         let version = version::get_gl_version(&glow);
         let extensions = extensions::get_extensions(&glow);
-        check_gl_compatibility(&version)?;
+        check_gl_compatibility(&glow, &version)?;
+        #[cfg(safegl_browser)]
+        let webgl = webgl::WebGl::new(backend.webgl2_context(), &extensions::hidden_extensions());
+        #[cfg(not(safegl_browser))]
+        let webgl = webgl::WebGl::new();
 
-        let capabilities = capabilities::get_capabilities(&glow, &version, &extensions);
+        let mut capabilities =
+            capabilities::get_capabilities(&glow, &extra, &webgl, &version, &extensions);
+        capabilities::clamp_to_minimums(&mut capabilities);
         let report_debug_output_errors = Cell::new(true);
 
         let vertex_array_objects = vertex_array_object::VertexAttributesSystem::new();
@@ -210,8 +391,16 @@ impl Context {
         let resident_texture_handles = RefCell::new(Vec::new());
         let resident_image_handles = RefCell::new(Vec::new());
 
+        let errors_only = matches!(callback_behavior, DebugCallbackBehavior::DebugMessageOnError);
+        #[cfg(any(safegl_gl43, safegl_gles30))]
+        let log = matches!(callback_behavior, DebugCallbackBehavior::Log);
+        #[cfg(not(any(safegl_gl43, safegl_gles30)))]
+        let log = false;
         let (debug_callback, synchronous) = match callback_behavior {
             DebugCallbackBehavior::Ignore => (None, false),
+            // logged in the order of the commands
+            #[cfg(any(safegl_gl43, safegl_gles30))]
+            DebugCallbackBehavior::Log => (None, true),
             DebugCallbackBehavior::DebugMessageOnError => (
                 Some(Box::new(default_debug_callback) as debug::DebugCallback),
                 true,
@@ -226,26 +415,38 @@ impl Context {
             } => (Some(callback), synchronous),
         };
 
+        let polls_errors = is_webgl() && debug_callback.is_some();
         let context = Rc::new(Context {
             glow,
             extra,
+            webgl,
             state: gl_state,
             version,
             extensions,
             capabilities,
-            debug_callback,
+            debug_callback: RefCell::new(debug_callback),
+            frame_in_progress: Cell::new(false),
+            debug_callback_panic: Cell::new(None),
+            debug_output_synchronous: synchronous,
+            debug_output_errors_only: errors_only,
+            debug_output_log: log,
+            debug_output_polls_errors: polls_errors,
+            debug_group_depth: Cell::new(0),
+            generation: Cell::new(0),
             report_debug_output_errors,
             backend: RefCell::new(Box::new(backend)),
             check_current_context,
             framebuffer_objects: Some(framebuffer_objects),
             vertex_array_objects,
             samplers,
+            #[cfg(safegl_gl43)]
+            format_infos: RefCell::new(HashMap::new()),
             resident_texture_handles,
             resident_image_handles,
         });
 
-        if context.debug_callback.is_some() {
-            init_debug_callback(&context, synchronous);
+        if context.debug_callback.borrow().is_some() || context.debug_output_log {
+            init_debug_callback(&context);
         }
 
         // making sure that an error wasn't triggered during initialization
@@ -260,9 +461,7 @@ impl Context {
             /*assert!(::get_gl_error(&mut ctxt).is_none(),
             "SafeGL has triggered an OpenGL error during initialization. Please report \
              this error: https://github.com/viniciusmorgado/safegl/issues");*/
-            if ctxt.version.0 == Api::Gl && ctxt.extensions.gl_arb_seamless_cube_map {
-                ctxt.glow.enable(glow::TEXTURE_CUBE_MAP_SEAMLESS);
-            }
+            init_state(&ctxt);
         }
 
         Ok(context)
@@ -283,34 +482,76 @@ impl Context {
     where
         B: Backend + 'static,
     {
-        // framebuffer objects and vertex array objects aren't shared,
-        // so we have to destroy them
+        self.rebuild_inner(move |context| {
+            let old_backend = context.backend.replace(Box::new(new_backend));
+            Box::new(move |context: &Context| {
+                context.backend.replace(old_backend);
+            })
+        })
+    }
+
+    /// Changes the OpenGL context associated with this context. `switch` changes it in the
+    /// backend, and returns a function that changes it back if the new one isn't compatible.
+    pub(crate) unsafe fn rebuild_inner<'a, F>(&self, switch: F) -> Result<(), IncompatibleOpenGl>
+    where
+        F: FnOnce(&Context) -> Box<dyn FnOnce(&Context) + 'a>,
+    {
         {
             let mut ctxt = self.make_current();
+
+            // framebuffer objects and vertex array objects aren't shared,
+            // so we have to destroy them
             fbo::FramebuffersContainer::purge_all(&mut ctxt);
             vertex_array_object::VertexAttributesSystem::purge_all(&mut ctxt);
+
+            // the old context could outlive this one and send messages to a dangling pointer
+            if ctxt.state.enabled_debug_output == Some(true) {
+                ctxt.glow.disable(glow::DEBUG_OUTPUT);
+                ctxt.state.enabled_debug_output = Some(false);
+            }
         }
 
-        new_backend.make_current();
+        let switch_back = switch(self);
+        self.backend.borrow().make_current();
 
-        let version = version::get_gl_version(&self.glow);
-        let extensions = extensions::get_extensions(&self.glow);
-        if version != self.version || extensions != self.extensions {
+        // glow reads the version and the extensions once, when it is created
+        let new_glow = self.backend.borrow().create_glow_context();
+        let version = version::get_gl_version(&new_glow);
+        let extensions = extensions::get_extensions(&new_glow);
+        let compatible = check_gl_compatibility(&new_glow, &version).and_then(|()| {
+            if version == self.version && extensions == self.extensions {
+                Ok(())
+            } else {
+                Err(IncompatibleOpenGl(format!(
+                    "the new context provides OpenGL {:?} {}.{} and its extensions, instead of \
+                     {:?} {}.{} and the extensions of the first context",
+                    version.0, version.1, version.2, self.version.0, self.version.1, self.version.2
+                )))
+            }
+        });
+        if let Err(error) = compatible {
+            switch_back(self);
             self.backend.borrow().make_current();
-            return Err(IncompatibleOpenGl(format!(
-                "the new context provides OpenGL {:?} {}.{} and its extensions, instead of \
-                 {:?} {}.{} and the extensions of the first context",
-                version.0, version.1, version.2, self.version.0, self.version.1, self.version.2
-            )));
+            if self.debug_callback.borrow().is_some() || self.debug_output_log {
+                init_debug_callback(self);
+            }
+            return Err(error);
         }
 
         *self.state.borrow_mut() = Default::default();
-        *self.backend.borrow_mut() = Box::new(new_backend);
+        self.debug_group_depth.set(0);
+        self.generation.set(self.generation.get() + 1);
+
+        // the debug output and the other state are set up again in the new context
+        if self.debug_callback.borrow().is_some() || self.debug_output_log {
+            init_debug_callback(self);
+        }
+        init_state(&self.make_current());
 
         // making textures resident
         let textures = self.resident_texture_handles.borrow();
-        for &texture in textures.iter() {
-            self.extra.MakeTextureHandleResidentARB(texture);
+        for texture in textures.iter() {
+            self.extra.MakeTextureHandleResidentARB(texture.handle);
         }
 
         // making images resident
@@ -338,6 +579,7 @@ impl Context {
             let mut ctxt = self.make_current();
 
             unsafe {
+                crate::fbo::suspend_framebuffer_pass(&mut ctxt);
                 ctxt.glow.bind_framebuffer(glow::FRAMEBUFFER, None);
             }
             ctxt.state.draw_framebuffer = None;
@@ -352,7 +594,9 @@ impl Context {
         // swapping
         let err = backend.swap_buffers();
         if let Err(SwapBuffersError::ContextLost) = err {
-            self.state.borrow_mut().lost_context = true;
+            let mut state = self.state.borrow_mut();
+            state.lost_context = true;
+            state.reset_status = gl::UNKNOWN_CONTEXT_RESET;
         }
         err
     }
@@ -415,19 +659,14 @@ impl Context {
         self.capabilities().debug
     }
 
-    /// Returns true if the context is in "forward-compatible" mode.
+    /// Returns true if the context has the "forward-compatible" flag, which removes the
+    /// deprecated functionality of desktop OpenGL.
     ///
-    /// Forward-compatible mode means that no deprecated functionality will be supported.
+    /// SafeGL behaves as if every desktop context were forward-compatible, whatever this flag:
+    /// it never uses deprecated functionality, and refuses lines wider than 1 pixel.
     #[inline]
     pub fn is_forward_compatible(&self) -> bool {
         self.capabilities().forward_compatible
-    }
-
-    /// Returns this context's OpenGL profile if available.
-    ///
-    /// The context profile is available from OpenGL 3.2 onwards. Returns `None` if not supported.
-    pub fn get_opengl_profile(&self) -> Option<Profile> {
-        self.capabilities().profile
     }
 
     /// Returns true if out-of-bound buffer access from the GPU side (inside a program) cannot
@@ -439,10 +678,32 @@ impl Context {
         self.capabilities().robustness
     }
 
-    /// Returns true if a context loss is possible.
+    /// Returns true if a context loss is possible: the context was created with the
+    /// `LoseContextOnReset` reset notification strategy.
     #[inline]
     pub fn is_context_loss_possible(&self) -> bool {
-        self.capabilities().can_lose_context
+        self.capabilities().reset_notification == ResetNotificationStrategy::LoseContextOnReset
+    }
+
+    /// Returns true if the context was created without error checking (OpenGL 4.6 or
+    /// `GL_KHR_no_error`), in which OpenGL errors are undefined behavior. SafeGL validates its
+    /// calls itself, but the debug callback receives no error messages from such a context.
+    #[cfg(safegl_gl46)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl46)))]
+    #[inline]
+    pub fn is_no_error(&self) -> bool {
+        self.capabilities().no_error
+    }
+
+    /// Marks the context lost for good, with an unknown reset status if it wasn't known lost:
+    /// the browser restored its WebGL context, which belongs to a new context now.
+    #[cfg(safegl_browser)]
+    pub(crate) fn mark_lost(&self) {
+        let mut state = self.state.borrow_mut();
+        if !state.lost_context {
+            state.lost_context = true;
+            state.reset_status = gl::UNKNOWN_CONTEXT_RESET;
+        }
     }
 
     /// Returns true if the context has been lost and needs to be recreated.
@@ -454,36 +715,54 @@ impl Context {
     /// is detected), then calls `glGetGraphicsResetStatus`. If this function is not available,
     /// returns false.
     pub fn is_context_lost(&self) -> bool {
-        if self.state.borrow().lost_context {
-            return true;
+        self.reset_status() != gl::NO_ERROR
+    }
+
+    /// Returns how the GPU reset that lost the context involved it, or `None` if the context
+    /// isn't lost, or if the backend can't tell resets (OpenGL 4.5, OpenGL ES 3.2,
+    /// `GL_KHR_robustness`, `GL_ARB_robustness` or `GL_EXT_robustness`, and the context loss
+    /// events of WebGL, whose status is `Unknown`).
+    ///
+    /// A context created with the `NoResetNotification` strategy (see
+    /// `Capabilities::reset_notification`) isn't told about resets, so this is always `None`.
+    /// The status stays once the context is known to be lost, like `is_context_lost`.
+    pub fn graphics_reset_status(&self) -> Option<GraphicsResetStatus> {
+        match self.reset_status() {
+            gl::NO_ERROR => None,
+            gl::GUILTY_CONTEXT_RESET => Some(GraphicsResetStatus::Guilty),
+            gl::INNOCENT_CONTEXT_RESET => Some(GraphicsResetStatus::Innocent),
+            _ => Some(GraphicsResetStatus::Unknown),
+        }
+    }
+
+    /// Returns the reset status that made the context lost, or `GL_NO_ERROR` if it isn't lost.
+    ///
+    /// If the context has been determined lost before, returns the status of then. Otherwise,
+    /// asks the backend (which is how a WebGL context loss is detected), then calls
+    /// `glGetGraphicsResetStatus` if the context has it.
+    fn reset_status(&self) -> gl::types::GLenum {
+        {
+            let state = self.state.borrow();
+            if state.lost_context {
+                return state.reset_status;
+            }
         }
 
         let lost_by_backend = self.backend.borrow().is_context_lost();
 
         let mut ctxt = self.make_current();
 
-        let lost = if lost_by_backend {
-            true
-        } else if is_webgl() {
-            // WebGL has no `glGetGraphicsResetStatus`; the backend is the only source
-            false
-        } else if ctxt.version >= &Version(Api::Gl, 4, 5)
-            || ctxt.version >= &Version(Api::GlEs, 3, 2)
-            || ctxt.extensions.gl_khr_robustness
-        {
-            unsafe { ctxt.extra.GetGraphicsResetStatus() != gl::NO_ERROR }
-        } else if ctxt.extensions.gl_ext_robustness {
-            unsafe { ctxt.extra.GetGraphicsResetStatusEXT() != gl::NO_ERROR }
-        } else if ctxt.extensions.gl_arb_robustness {
-            unsafe { ctxt.extra.GetGraphicsResetStatusARB() != gl::NO_ERROR }
+        let status = if lost_by_backend {
+            gl::UNKNOWN_CONTEXT_RESET
         } else {
-            false
+            query_graphics_reset_status(&ctxt).unwrap_or(gl::NO_ERROR)
         };
 
-        if lost {
+        if status != gl::NO_ERROR {
             ctxt.state.lost_context = true;
+            ctxt.state.reset_status = status;
         }
-        lost
+        status
     }
 
     /// Returns the behavior when the current OpenGL context is changed.
@@ -493,6 +772,58 @@ impl Context {
     #[inline]
     pub fn get_release_behavior(&self) -> ReleaseBehavior {
         self.capabilities().release_behavior
+    }
+
+    /// Returns the range and the precision of the numbers of a precision qualifier in the vertex
+    /// or fragment shader, or `None` for another stage or without OpenGL 4.1, OpenGL ES or
+    /// `GL_ARB_ES2_compatibility`.
+    ///
+    /// Desktop OpenGL has the same precision for every qualifier: the qualifiers only matter to
+    /// OpenGL ES, where `mediump` and `lowp` can be less precise than `highp`, which the fragment
+    /// shaders of OpenGL ES 3.0 always have.
+    #[cfg(any(safegl_gl41, safegl_gles30, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl41, safegl_gles30, safegl_webgl))))]
+    pub fn shader_precision_format(
+        &self,
+        shader: crate::program::ShaderType,
+        qualifier: crate::program::PrecisionQualifier,
+    ) -> Option<crate::program::ShaderPrecision> {
+        use crate::program::ShaderType;
+
+        if !matches!(shader, ShaderType::Vertex | ShaderType::Fragment) {
+            return None;
+        }
+        let ctxt = self.make_current();
+        if ctxt.version.0 != Api::GlEs
+            && ctxt.version < &Version(Api::Gl, 4, 1)
+            && !ctxt.extensions.gl_arb_es2_compatibility
+        {
+            return None;
+        }
+
+        let format = unsafe {
+            ctxt.glow
+                .get_shader_precision_format(shader.to_opengl_type(), qualifier.to_glenum())
+        }?;
+        Some(crate::program::ShaderPrecision {
+            range: (format.range_min, format.range_max),
+            precision: format.precision,
+        })
+    }
+
+    /// Returns the time of the GPU in nanoseconds, when it has received every previous command
+    /// but not necessarily run them (`GL_TIMESTAMP`), or `None` on OpenGL ES without
+    /// `GL_EXT_disjoint_timer_query`, and on WebGL without `EXT_disjoint_timer_query_webgl2`.
+    /// `debug::TimestampQuery` gives the time when the commands have run, and the two use the
+    /// same clock.
+    #[cfg(any(safegl_desktop, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_webgl))))]
+    pub fn gpu_timestamp(&self) -> Option<u64> {
+        let ctxt = self.make_current();
+        if ctxt.version.0 != Api::Gl && !ctxt.extensions.disjoint_timer_query() {
+            return None;
+        }
+        Some(unsafe { ctxt.glow.get_parameter_i64(gl::TIMESTAMP) } as u64)
     }
 
     /// Returns the maximum value that can be used for anisotropic filtering, or `None`
@@ -531,6 +862,24 @@ impl Context {
                 ctxt.extra.ReleaseShaderCompiler();
             }
         }
+    }
+
+    /// Sets the number of threads that the driver may use to compile and link the programs of
+    /// `Program::new_pending` in the background: `Some(0)` compiles them when they are created,
+    /// `None` lets the driver choose (`glMaxShaderCompilerThreadsKHR`).
+    ///
+    /// Returns false if the backend can't set it: without `GL_KHR_parallel_shader_compile` or
+    /// `GL_ARB_parallel_shader_compile`, and in browsers, which choose.
+    pub fn set_shader_compiler_threads(&self, threads: Option<u32>) -> bool {
+        let ctxt = self.make_current();
+        let available = !is_webgl()
+            && (ctxt.extensions.gl_khr_parallel_shader_compile
+                || ctxt.extensions.gl_arb_parallel_shader_compile);
+        if available && !ctxt.objects_lost() {
+            // glow calls the function of the KHR extension if it is loaded, else the ARB one
+            unsafe { ctxt.glow.max_shader_compiler_threads(threads.unwrap_or(u32::MAX)) };
+        }
+        available
     }
 
     /// Returns an estimate of the amount of video memory available in bytes.
@@ -590,9 +939,14 @@ impl Context {
         };
 
         let mut data = Vec::with_capacity(0);
+        // the surfaces without front buffer show their back buffer
+        let front = match ctxt.capabilities.front_buffer {
+            gl::BACK_LEFT => gl::BACK_LEFT,
+            _ => gl::FRONT_LEFT,
+        };
         ops::read(
             &mut ctxt,
-            ops::Source::DefaultFramebuffer(gl::FRONT_LEFT),
+            ops::Source::DefaultFramebuffer(front),
             &rect,
             &mut data,
             false,
@@ -605,14 +959,29 @@ impl Context {
     ///
     /// **If `action` manipulates any OpenGL state, it must be restored before `action`
     /// completes, or [`Context::restore_state`] must be called afterwards.**
+    ///
+    /// The context is current when `action` starts, and `action` can use SafeGL. SafeGL's vertex
+    /// array object is unbound, so that the code can't change it by binding buffers.
     #[inline]
     pub unsafe fn exec_in_context<'a, T, F>(&self, action: F) -> T
     where
         T: Send + 'static,
         F: FnOnce() -> T + 'a,
     {
-        let _ctxt = self.make_current();
-        action()
+        {
+            let mut ctxt = self.make_current();
+            if ctxt.state.vertex_array.is_some() {
+                ctxt.glow.bind_vertex_array(None);
+                ctxt.state.vertex_array = None;
+            }
+        }
+        let result = action();
+
+        // the debug callback panicked on a message of the closure
+        if let Some(payload) = self.debug_callback_panic.take() {
+            panic::resume_unwind(payload);
+        }
+        result
     }
 
     /// Makes the OpenGL state match the state that SafeGL expects, after code outside of SafeGL
@@ -686,10 +1055,11 @@ impl Context {
     /// You normally don't need to call this function manually, except for debugging purposes.
     #[inline]
     pub fn finish(&self) {
-        let ctxt = self.make_current();
+        let mut ctxt = self.make_current();
         unsafe {
             ctxt.glow.finish();
         }
+        ctxt.state.fences_finished = ctxt.state.fences_created;
     }
 
     /// Calls `glFlush()`. This starts executing the commands that you have issued if it is not
@@ -719,12 +1089,20 @@ impl Context {
     pub fn insert_debug_marker(&self, marker: &str) -> Result<(), ()> {
         let ctxt = self.make_current();
 
-        if ctxt.extensions.gl_gremedy_string_marker {
-            let marker = marker.as_bytes();
+        // `glDebugMessageInsert` is core in OpenGL 4.3 and OpenGL ES 3.2, and glow calls
+        // `glDebugMessageInsertKHR` on OpenGL ES with `GL_KHR_debug`
+        if !is_webgl()
+            && (ctxt.version >= &Version(Api::Gl, 4, 3)
+                || ctxt.version >= &Version(Api::GlEs, 3, 2)
+                || ctxt.extensions.gl_khr_debug)
+        {
             unsafe {
-                ctxt.extra.StringMarkerGREMEDY(
-                    marker.len() as gl::types::GLsizei,
-                    marker.as_ptr() as *const _,
+                ctxt.glow.debug_message_insert(
+                    glow::DEBUG_SOURCE_APPLICATION,
+                    glow::DEBUG_TYPE_MARKER,
+                    0,
+                    glow::DEBUG_SEVERITY_NOTIFICATION,
+                    marker,
                 )
             };
             Ok(())
@@ -770,10 +1148,27 @@ impl ContextExt for Context {
             }
         }
 
+        // SafeGL can't issue commands while it is already issuing some: from a debug callback
+        // or a destructor that runs in the middle of a command
+        let mut state = self.state.try_borrow_mut().expect(
+            "SafeGL was called while it was already issuing OpenGL commands, for example from a \
+             debug callback",
+        );
+
+        // browsers tell at once when they lose the context, whose commands then do nothing and
+        // can't create objects
+        if is_webgl() && !state.lost_context && self.backend.borrow().is_context_lost() {
+            state.lost_context = true;
+            state.reset_status = gl::UNKNOWN_CONTEXT_RESET;
+        }
+
         CommandContext {
+            context: self,
             glow: &self.glow,
             extra: &self.extra,
-            state: self.state.borrow_mut(),
+            webgl: &self.webgl,
+            sampled_textures: Vec::new(),
+            state,
             version: &self.version,
             extensions: &self.extensions,
             capabilities: &self.capabilities,
@@ -823,8 +1218,11 @@ impl Drop for Context {
             }
 
             let mut ctxt = CommandContext {
+                context: self,
                 glow: &self.glow,
                 extra: &self.extra,
+                webgl: &self.webgl,
+                sampled_textures: Vec::new(),
                 state: self.state.borrow_mut(),
                 version: &self.version,
                 extensions: &self.extensions,
@@ -850,7 +1248,7 @@ impl Drop for Context {
 
             // disabling callback
             if ctxt.state.enabled_debug_output != Some(false) {
-                if ctxt.version >= &Version(Api::Gl, 4, 5) || ctxt.extensions.gl_khr_debug {
+                if ctxt.version >= &Version(Api::Gl, 4, 3) || ctxt.extensions.gl_khr_debug {
                     ctxt.glow.disable(glow::DEBUG_OUTPUT);
                 } else if ctxt.extensions.gl_arb_debug_output {
                     ctxt.extra.DebugMessageCallbackARB(None, ptr::null());
@@ -880,39 +1278,107 @@ impl<'a> CapabilitiesSource for CommandContext<'a> {
     }
 }
 
-/// Checks whether the backend supports SafeGL. Returns an `Err` if it doesn't.
-/// Minimum desktop OpenGL version supported by SafeGL (the `gl41` tier).
-const MIN_GL_VERSION: Version = Version(Api::Gl, 4, 1);
-/// Minimum OpenGL ES version supported by SafeGL (the `gles30` tier, also WebGL 2).
+/// Calls the `glGetGraphicsResetStatus` of the context, or returns `None` if it has none.
+///
+/// The function is core in OpenGL 4.5 and OpenGL ES 3.2, and desktop `GL_KHR_robustness` uses the
+/// same name; OpenGL ES names it with a `KHR` suffix, and `GL_EXT_robustness` and
+/// `GL_ARB_robustness` with their suffixes. WebGL has none: the backend is its only source.
+fn query_graphics_reset_status(ctxt: &CommandContext<'_>) -> Option<gl::types::GLenum> {
+    let version = ctxt.version;
+    let extensions = ctxt.extensions;
+    unsafe {
+        if is_webgl() {
+            None
+        } else if version >= &Version(Api::Gl, 4, 5)
+            || version >= &Version(Api::GlEs, 3, 2)
+            || (version.0 == Api::Gl && extensions.gl_khr_robustness)
+        {
+            Some(ctxt.extra.GetGraphicsResetStatus())
+        } else if extensions.gl_khr_robustness {
+            Some(ctxt.extra.GetGraphicsResetStatusKHR())
+        } else if extensions.gl_ext_robustness {
+            Some(ctxt.extra.GetGraphicsResetStatusEXT())
+        } else if extensions.gl_arb_robustness {
+            Some(ctxt.extra.GetGraphicsResetStatusARB())
+        } else {
+            None
+        }
+    }
+}
+
+/// Minimum desktop OpenGL version supported by SafeGL, whatever the level.
+const MIN_GL_VERSION: Version = Version(Api::Gl, 4, 0);
+/// Minimum OpenGL ES version supported by SafeGL, whatever the level (also WebGL 2).
 const MIN_GLES_VERSION: Version = Version(Api::GlEs, 3, 0);
 
-fn check_gl_compatibility(version: &Version) -> Result<(), IncompatibleOpenGl> {
+/// Checks whether the backend supports SafeGL. Returns an `Err` if it doesn't.
+fn check_gl_compatibility(gl: &glow::Context, version: &Version) -> Result<(), IncompatibleOpenGl> {
     let minimum = match version.0 {
         Api::Gl => MIN_GL_VERSION,
         Api::GlEs => MIN_GLES_VERSION,
     };
 
-    if version >= &minimum {
-        Ok(())
-    } else {
-        Err(IncompatibleOpenGl(format!(
+    if version < &minimum {
+        return Err(IncompatibleOpenGl(format!(
             "SafeGL requires {:?} {}.{} or newer, but the driver provides {}.{}",
             minimum.0, minimum.1, minimum.2, version.1, version.2
-        )))
+        )));
     }
+
+    // only the core profile of desktop OpenGL is supported
+    if version.0 == Api::Gl {
+        let mask = unsafe { gl.get_parameter_i32(glow::CONTEXT_PROFILE_MASK) } as u32;
+        if mask & glow::CONTEXT_COMPATIBILITY_PROFILE_BIT != 0 {
+            return Err(IncompatibleOpenGl(
+                "SafeGL requires a core profile context, but the driver provides a \
+                 compatibility profile context: request the core profile, for example with \
+                 `ContextAttributesBuilder::with_profile(GlProfile::Core)`"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Describes the behavior that the debug output should have.
+///
+/// The synchronous behaviors (`DebugMessageOnError`, the default in debug builds, and `Custom`
+/// with `synchronous: true`) make the driver report each message during the call that caused
+/// it, which disables the threaded optimizations of some drivers and costs some speed. Without
+/// them, the NVIDIA driver runs OpenGL commands on a worker thread, which waits for the vertical
+/// synchronization by spinning: a program that does little else shows a CPU core busy. Set the
+/// `__GL_THREADED_OPTIMIZATIONS=0` environment variable, or `__GL_YIELD=USLEEP`, to avoid it.
+///
+/// The messages come from OpenGL 4.3, OpenGL ES 3.2 or `GL_KHR_debug`, which SafeGL turns on in
+/// every context. Drivers below them that only have `GL_ARB_debug_output` may keep the messages
+/// of contexts that aren't debug contexts, and nothing can turn them on there.
+///
+/// WebGL has no debug output: with a callback (`DebugMessageOnError`, `PrintAll`, `Custom`), the
+/// callback gets the error of `glGetError` after each operation, as a message of high severity
+/// from the API whose id is the error. Each `glGetError` waits for the browser, which slows down
+/// every operation, which is why release builds use `Ignore` by default. The messages of the
+/// default callbacks go to the browser's console.
 pub enum DebugCallbackBehavior {
     /// Don't do anything. This is the default behavior in release.
     Ignore,
 
     /// Print a message on stdout on error, except in some circumstances like when compiling
     /// shaders. This is the default behavior in debug mode.
+    ///
+    /// Only the messages of medium and high severity are printed, so the driver is told not to
+    /// generate the others: some drivers format a notification for every buffer they create.
     DebugMessageOnError,
 
     /// Print every single output received by the driver.
     PrintAll,
+
+    /// Don't call a callback, but keep the messages in the message log of the context, which
+    /// `Context::debug_message_log` reads (OpenGL 4.3, OpenGL ES 3.2 or `GL_KHR_debug`). Every
+    /// message is logged, synchronously.
+    #[cfg(any(safegl_gl43, safegl_gles30))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles30))))]
+    Log,
 
     /// Use a custom callback.
     Custom {
@@ -958,16 +1424,29 @@ fn default_debug_callback(
     };
 
     if report_debug_output_errors {
-        eprint!(
-            "Debug message with high or medium severity: `{}`.\n\
+        // browsers have no standard error: the message goes to their console, with its stack
+        #[cfg(safegl_browser)]
+        web_sys::console::error_1(
+            &format!(
+                "Debug message with high or medium severity: `{}`.\n\
                  Please report this error: https://github.com/viniciusmorgado/safegl/issues",
-            message
+                message
+            )
+            .into(),
         );
+        #[cfg(not(safegl_browser))]
+        {
+            eprint!(
+                "Debug message with high or medium severity: `{}`.\n\
+                     Please report this error: https://github.com/viniciusmorgado/safegl/issues",
+                message
+            );
 
-        #[cfg(feature = "backtrace")]
-        print_backtrace();
+            #[cfg(feature = "backtrace")]
+            print_backtrace();
 
-        eprintln!("\n");
+            eprintln!("\n");
+        }
     }
 }
 
@@ -1012,7 +1491,7 @@ fn printall_debug_callback(
     _: bool,
     message: &str,
 ) {
-    eprintln!(
+    let text = format!(
         "Source: {src:?}\t\tSeverity: {sev:?}\t\tType: {ty:?}\t\tId: {id}\n{msg}",
         src = source,
         sev = severity,
@@ -1020,83 +1499,106 @@ fn printall_debug_callback(
         id = id,
         msg = message
     );
+    // browsers have no standard error: the message goes to their console
+    #[cfg(safegl_browser)]
+    web_sys::console::log_1(&text.into());
+    #[cfg(not(safegl_browser))]
+    eprintln!("{}", text);
 }
 
 /// Initializes `GL_KHR_debug`, `GL_ARB_debug`, or a similar extension so that the debug output
 /// is reported.
-fn init_debug_callback(context: &Rc<Context>, synchronous: bool) {
+/// Sets up the state that SafeGL expects in a new OpenGL context.
+unsafe fn init_state(ctxt: &CommandContext<'_>) {
+    // core in OpenGL 3.2, and always enabled on OpenGL ES
+    if ctxt.version.0 == Api::Gl {
+        ctxt.glow.enable(glow::TEXTURE_CUBE_MAP_SEAMLESS);
+    }
+}
+
+/// Disables the debug messages of low severity and notifications, which the default callback
+/// ignores: some drivers spend a lot of time formatting them, for every buffer for example.
+unsafe fn disable_minor_debug_messages(
+    control: impl Fn(gl::types::GLenum, gl::types::GLenum, gl::types::GLenum, gl::types::GLboolean),
+    has_notifications: bool,
+) {
+    control(gl::DONT_CARE, gl::DONT_CARE, gl::DEBUG_SEVERITY_LOW, gl::FALSE);
+    if has_notifications {
+        control(gl::DONT_CARE, gl::DONT_CARE, gl::DEBUG_SEVERITY_NOTIFICATION, gl::FALSE);
+    }
+}
+
+fn init_debug_callback(context: &Context) {
+    let synchronous = context.debug_output_synchronous;
+    let errors_only = context.debug_output_errors_only;
+
     // this is the C callback
     extern "system" fn callback_wrapper(
         source: gl::types::GLenum,
         ty: gl::types::GLenum,
         id: gl::types::GLuint,
         severity: gl::types::GLenum,
-        _length: gl::types::GLsizei,
+        length: gl::types::GLsizei,
         message: *const gl::types::GLchar,
         user_param: *mut raw::c_void,
     ) {
-        // note that we transmute the user param into a proper context
-        // in order to enforce safety here, the context disables debug output and flushes in its
-        // destructor
+        // the user param is the context, which disables debug output and flushes in its
+        // destructor, so that it outlives the messages
+        let context: &Context = unsafe { &*(user_param as *const Context) };
 
-        let user_param = user_param as *const Context;
-        let user_param: &mut Context = unsafe { mem::transmute(user_param) };
-
-        let message =
-            unsafe { String::from_utf8(CStr::from_ptr(message).to_bytes().to_vec()).unwrap() };
-
-        let severity = match severity {
-            gl::DEBUG_SEVERITY_NOTIFICATION => debug::Severity::Notification,
-            gl::DEBUG_SEVERITY_LOW => debug::Severity::Low,
-            gl::DEBUG_SEVERITY_MEDIUM => debug::Severity::Medium,
-            gl::DEBUG_SEVERITY_HIGH => debug::Severity::High,
-            _ => return, // TODO: what to do in this situation?
+        // the message has `length` bytes: drivers pass the messages of debug groups and of
+        // inserted messages as they were given, without a null terminator
+        let message = unsafe {
+            let bytes = if length >= 0 {
+                std::slice::from_raw_parts(message as *const u8, length as usize)
+            } else {
+                CStr::from_ptr(message).to_bytes()
+            };
+            String::from_utf8_lossy(bytes).into_owned()
         };
 
-        let source = match source {
-            gl::DEBUG_SOURCE_API => debug::Source::Api,
-            gl::DEBUG_SOURCE_WINDOW_SYSTEM => debug::Source::WindowSystem,
-            gl::DEBUG_SOURCE_SHADER_COMPILER => debug::Source::ShaderCompiler,
-            gl::DEBUG_SOURCE_THIRD_PARTY => debug::Source::ThirdParty,
-            gl::DEBUG_SOURCE_APPLICATION => debug::Source::Application,
-            gl::DEBUG_SOURCE_OTHER => debug::Source::OtherSource,
-            _ => return, // TODO: what to do in this situation?
+        // a message with a value outside of the specification is dropped
+        let (severity, source, ty) = match (
+            debug::Severity::from_glenum(severity),
+            debug::Source::from_glenum(source),
+            debug::MessageType::from_glenum(ty),
+        ) {
+            (Some(severity), Some(source), Some(ty)) => (severity, source, ty),
+            _ => return,
         };
 
-        let ty = match ty {
-            gl::DEBUG_TYPE_ERROR => debug::MessageType::Error,
-            gl::DEBUG_TYPE_DEPRECATED_BEHAVIOR => debug::MessageType::DeprecatedBehavior,
-            gl::DEBUG_TYPE_UNDEFINED_BEHAVIOR => debug::MessageType::UndefinedBehavior,
-            gl::DEBUG_TYPE_PORTABILITY => debug::MessageType::Portability,
-            gl::DEBUG_TYPE_PERFORMANCE => debug::MessageType::Performance,
-            gl::DEBUG_TYPE_MARKER => debug::MessageType::Marker,
-            gl::DEBUG_TYPE_PUSH_GROUP => debug::MessageType::PushGroup,
-            gl::DEBUG_TYPE_POP_GROUP => debug::MessageType::PopGroup,
-            gl::DEBUG_TYPE_OTHER => debug::MessageType::Other,
-            _ => return, // TODO: what to do in this situation?
+        // a callback that triggers messages itself isn't called again for them
+        let mut callback = match context.debug_callback.try_borrow_mut() {
+            Ok(callback) => callback,
+            Err(_) => return,
         };
-
-        if let Some(callback) = user_param.debug_callback.as_mut() {
-            // FIXME: catch_panic here once it's stable
-            callback(
-                source,
-                ty,
-                severity,
-                id,
-                user_param.report_debug_output_errors.get(),
-                &message,
-            );
+        if let Some(callback) = callback.as_mut() {
+            // a panic can't unwind through OpenGL: it is resumed when the command returns
+            let report_errors = context.report_debug_output_errors.get();
+            let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                callback(source, ty, severity, id, report_errors, &message)
+            }));
+            if let Err(payload) = result {
+                context.debug_callback_panic.set(Some(payload));
+            }
         }
     }
 
     struct ContextRawPtr(*const Context);
     unsafe impl Send for ContextRawPtr {}
-    let context_raw_ptr = ContextRawPtr(&**context);
+    let context_raw_ptr = ContextRawPtr(context);
+
+    // without a callback, the messages go to the message log
+    let callback: gl::types::GLDEBUGPROC = if context.debug_output_log {
+        None
+    } else {
+        Some(callback_wrapper)
+    };
 
     unsafe {
         let mut ctxt = context.make_current();
 
-        if ctxt.version >= &Version(Api::Gl, 4, 5)
+        if ctxt.version >= &Version(Api::Gl, 4, 3)
             || ctxt.version >= &Version(Api::GlEs, 3, 2)
             || ctxt.extensions.gl_khr_debug
             || ctxt.extensions.gl_arb_debug_output
@@ -1106,12 +1608,12 @@ fn init_debug_callback(context: &Rc<Context>, synchronous: bool) {
                 ctxt.state.enabled_debug_output_synchronous = true;
             }
 
-            if ctxt.version >= &Version(Api::Gl, 4, 5)
+            if ctxt.version >= &Version(Api::Gl, 4, 3)
                 || ctxt.version >= &Version(Api::GlEs, 3, 2)
                 || (ctxt.version.0 == Api::Gl && ctxt.extensions.gl_khr_debug)
             {
                 ctxt.extra
-                    .DebugMessageCallback(Some(callback_wrapper), context_raw_ptr.0 as *const _);
+                    .DebugMessageCallback(callback, context_raw_ptr.0 as *const _);
                 ctxt.extra.DebugMessageControl(
                     gl::DONT_CARE,
                     gl::DONT_CARE,
@@ -1120,6 +1622,15 @@ fn init_debug_callback(context: &Rc<Context>, synchronous: bool) {
                     ptr::null(),
                     gl::TRUE,
                 );
+                if errors_only {
+                    disable_minor_debug_messages(
+                        |source, ty, severity, enabled| {
+                            ctxt.extra
+                                .DebugMessageControl(source, ty, severity, 0, ptr::null(), enabled)
+                        },
+                        true,
+                    );
+                }
 
                 if ctxt.state.enabled_debug_output != Some(true) {
                     ctxt.glow.enable(glow::DEBUG_OUTPUT);
@@ -1127,7 +1638,7 @@ fn init_debug_callback(context: &Rc<Context>, synchronous: bool) {
                 }
             } else if ctxt.extensions.gl_khr_debug {
                 ctxt.extra
-                    .DebugMessageCallbackKHR(Some(callback_wrapper), context_raw_ptr.0 as *const _);
+                    .DebugMessageCallbackKHR(callback, context_raw_ptr.0 as *const _);
                 ctxt.extra.DebugMessageControlKHR(
                     gl::DONT_CARE,
                     gl::DONT_CARE,
@@ -1136,6 +1647,15 @@ fn init_debug_callback(context: &Rc<Context>, synchronous: bool) {
                     ptr::null(),
                     gl::TRUE,
                 );
+                if errors_only {
+                    disable_minor_debug_messages(
+                        |source, ty, severity, enabled| {
+                            ctxt.extra
+                                .DebugMessageControlKHR(source, ty, severity, 0, ptr::null(), enabled)
+                        },
+                        true,
+                    );
+                }
 
                 if ctxt.state.enabled_debug_output != Some(true) {
                     ctxt.glow.enable(glow::DEBUG_OUTPUT);
@@ -1143,7 +1663,7 @@ fn init_debug_callback(context: &Rc<Context>, synchronous: bool) {
                 }
             } else {
                 ctxt.extra
-                    .DebugMessageCallbackARB(Some(callback_wrapper), context_raw_ptr.0 as *const _);
+                    .DebugMessageCallbackARB(callback, context_raw_ptr.0 as *const _);
                 ctxt.extra.DebugMessageControlARB(
                     gl::DONT_CARE,
                     gl::DONT_CARE,
@@ -1152,6 +1672,15 @@ fn init_debug_callback(context: &Rc<Context>, synchronous: bool) {
                     ptr::null(),
                     gl::TRUE,
                 );
+                if errors_only {
+                    disable_minor_debug_messages(
+                        |source, ty, severity, enabled| {
+                            ctxt.extra
+                                .DebugMessageControlARB(source, ty, severity, 0, ptr::null(), enabled)
+                        },
+                        false,
+                    );
+                }
 
                 ctxt.state.enabled_debug_output = Some(true);
             }

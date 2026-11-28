@@ -5,6 +5,9 @@ use safegl::Surface;
 
 mod support;
 
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 #[test]
 fn no_depth_buffer_depth_test() {
     let display = support::build_display();
@@ -123,7 +126,7 @@ fn simple_render_to_texture() {
         )
         .unwrap();
 
-    let read_back: Vec<Vec<(u8, u8, u8, u8)>> = texture.read();
+    let read_back: Vec<Vec<(u8, u8, u8, u8)>> = texture.read().unwrap();
 
     assert_eq!(read_back[0][0], (255, 0, 0, 255));
     assert_eq!(read_back[64][64], (255, 0, 0, 255));
@@ -141,21 +144,23 @@ fn depth_texture2d() {
 
     // the program returns a Z coordinate between 0 (left of screen) and 1 (right of screen)
     let program = program!(&display,
-    110 => {
+    330 => {
         vertex: "
-                #version 110
+                #version 330
 
-                attribute vec2 position;
+                in vec2 position;
 
                 void main() {
                     gl_Position = vec4(position, position.x, 1.0);
                 }
             ",
         fragment: "
-                #version 110
+                #version 330
+
+                out vec4 f_color;
 
                 void main() {
-                    gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0);
+                    f_color = vec4(1.0, 1.0, 1.0, 1.0);
                 }
             ",
     },
@@ -194,7 +199,9 @@ fn depth_texture2d() {
         .take(128)
         .collect::<Vec<_>>();
     let depth = match safegl::texture::DepthTexture2d::new(&display, depth_data) {
-        Err(_) => return,
+        Err(safegl::texture::TextureCreationError::TypeNotSupported)
+            | Err(safegl::texture::TextureCreationError::FormatNotSupported) => return,
+        Err(e) => panic!("{:?}", e),
         Ok(t) => t,
     };
 
@@ -215,7 +222,7 @@ fn depth_texture2d() {
         .unwrap();
 
     // reading back the color
-    let read_back: Vec<Vec<(u8, u8, u8, u8)>> = color.read();
+    let read_back: Vec<Vec<(u8, u8, u8, u8)>> = color.read().unwrap();
 
     assert_eq!(read_back[0][0], (255, 255, 255, 255));
     assert_eq!(read_back[127][127], (0, 0, 0, 255));
@@ -228,34 +235,28 @@ fn multioutput() {
     let display = support::build_display();
     let (vb, ib) = support::build_rectangle_vb_ib(&display);
 
-    let program = match safegl::Program::from_source(
-        &display,
-        "
-            #version 110
-
-            attribute vec2 position;
-
-            void main() {
-                gl_Position = vec4(position, 0.0, 1.0);
-            }
-        ",
-        "
-            #version 330
-
-            out vec4 color1;
-            out vec4 color2;
-
-            void main() {
-                color1 = vec4(1.0, 1.0, 1.0, 1.0);
-                color2 = vec4(1.0, 0.0, 0.0, 1.0);
-            }
-        ",
-        None,
-    ) {
-        Err(safegl::CompilationError(..)) => return,
-        Ok(p) => p,
-        e => e.unwrap(),
+    // OpenGL ES needs a location for each output when there are several
+    let (header, color1, color2) = if support::is_gles(&display) {
+        (
+            "#version 300 es\nprecision highp float;\n",
+            "layout(location = 0) out vec4 color1;",
+            "layout(location = 1) out vec4 color2;",
+        )
+    } else {
+        ("#version 330\n", "out vec4 color1;", "out vec4 color2;")
     };
+    let program = safegl::Program::from_source(
+        &display,
+        &format!(
+            "{header}in vec2 position;\nvoid main() {{ gl_Position = vec4(position, 0.0, 1.0); }}"
+        ),
+        &format!(
+            "{header}{color1}\n{color2}\n\
+             void main() {{ color1 = vec4(1.0, 1.0, 1.0, 1.0); color2 = vec4(1.0, 0.0, 0.0, 1.0); }}"
+        ),
+        None,
+    )
+    .unwrap();
 
     // building two empty color attachments
     let color1 = safegl::Texture2d::empty_with_format(
@@ -296,7 +297,7 @@ fn multioutput() {
         .unwrap();
 
     // checking color1
-    let read_back1: Vec<Vec<(u8, u8, u8, u8)>> = color1.read();
+    let read_back1: Vec<Vec<(u8, u8, u8, u8)>> = color1.read().unwrap();
     for row in read_back1.iter() {
         for pixel in row.iter() {
             assert_eq!(pixel, &(255, 255, 255, 255));
@@ -304,7 +305,7 @@ fn multioutput() {
     }
 
     // checking color2
-    let read_back2: Vec<Vec<(u8, u8, u8, u8)>> = color2.read();
+    let read_back2: Vec<Vec<(u8, u8, u8, u8)>> = color2.read().unwrap();
     for row in read_back2.iter() {
         for pixel in row.iter() {
             assert_eq!(pixel, &(255, 0, 0, 255));
@@ -320,7 +321,7 @@ fn array_level() {
 
     let texture = match safegl::texture::Texture2dArray::empty(&display, 128, 128, 4) {
         Ok(t) => t,
-        Err(_) => return,
+        Err(e) => panic!("{:?}", e),
     };
 
     let mut framebuffer = safegl::framebuffer::SimpleFrameBuffer::new(
@@ -358,7 +359,7 @@ fn cubemap_layer() {
 
     let texture = match safegl::texture::Cubemap::empty(&display, 128) {
         Ok(t) => t,
-        Err(_) => return,
+        Err(e) => panic!("{:?}", e),
     };
 
     let mut framebuffer = safegl::framebuffer::SimpleFrameBuffer::new(
@@ -408,39 +409,45 @@ fn multi_color_attachments_maximum() {
     safegl::framebuffer::MultiOutputFrameBuffer::new(&display, colors).unwrap();
 }
 
-#[cfg(feature = "gl46")]
+#[cfg(any(safegl_gl43, safegl_gles31))]
 #[test]
-#[should_panic]
 fn empty_framebuffer_wrong_layers() {
-    use safegl::framebuffer::EmptyFrameBuffer;
+    use safegl::framebuffer::{EmptyFrameBuffer, ValidationError};
 
     let display = support::build_display();
 
     // ignore the test
     if !EmptyFrameBuffer::is_supported(&display) {
-        panic!();
+        return;
     }
 
-    let _fb = EmptyFrameBuffer::new(&display, 256, 256, Some(0), None, true);
+    let fb = EmptyFrameBuffer::new(&display, 256, 256, Some(0), None, true);
+    assert!(matches!(
+        fb,
+        Err(ValidationError::EmptyFramebufferUnsupportedDimensions)
+    ));
 }
 
-#[cfg(feature = "gl46")]
+#[cfg(any(safegl_gl43, safegl_gles31))]
 #[test]
-#[should_panic]
 fn empty_framebuffer_wrong_samples() {
-    use safegl::framebuffer::EmptyFrameBuffer;
+    use safegl::framebuffer::{EmptyFrameBuffer, ValidationError};
 
     let display = support::build_display();
 
     // ignore the test
     if !EmptyFrameBuffer::is_supported(&display) {
-        panic!();
+        return;
     }
 
-    let _fb = EmptyFrameBuffer::new(&display, 256, 256, None, Some(0), true);
+    let fb = EmptyFrameBuffer::new(&display, 256, 256, None, Some(0), true);
+    assert!(matches!(
+        fb,
+        Err(ValidationError::EmptyFramebufferUnsupportedDimensions)
+    ));
 }
 
-#[cfg(feature = "gl46")]
+#[cfg(any(safegl_gl43, safegl_gles31))]
 #[test]
 fn empty_framebuffer_width_out_of_range() {
     use safegl::framebuffer::{EmptyFrameBuffer, ValidationError};
@@ -460,7 +467,7 @@ fn empty_framebuffer_width_out_of_range() {
     display.assert_no_error(None);
 }
 
-#[cfg(feature = "gl46")]
+#[cfg(any(safegl_gl43, safegl_gles31))]
 #[test]
 fn empty_framebuffer_height_out_of_range() {
     use safegl::framebuffer::{EmptyFrameBuffer, ValidationError};
@@ -480,7 +487,7 @@ fn empty_framebuffer_height_out_of_range() {
     display.assert_no_error(None);
 }
 
-#[cfg(feature = "gl46")]
+#[cfg(any(safegl_gl43, safegl_gles31))]
 #[test]
 fn empty_framebuffer_layers_out_of_range() {
     use safegl::framebuffer::{EmptyFrameBuffer, ValidationError};
@@ -500,7 +507,7 @@ fn empty_framebuffer_layers_out_of_range() {
     display.assert_no_error(None);
 }
 
-#[cfg(feature = "gl46")]
+#[cfg(any(safegl_gl43, safegl_gles31))]
 #[test]
 fn empty_framebuffer_samples_out_of_range() {
     use safegl::framebuffer::{EmptyFrameBuffer, ValidationError};
@@ -520,7 +527,7 @@ fn empty_framebuffer_samples_out_of_range() {
     display.assert_no_error(None);
 }
 
-#[cfg(feature = "gl46")]
+#[cfg(any(safegl_gl43, safegl_gles31))]
 #[test]
 fn empty_framebuffer_simple_draw() {
     use safegl::framebuffer::EmptyFrameBuffer;
@@ -544,5 +551,149 @@ fn empty_framebuffer_simple_draw() {
     )
     .unwrap();
 
+    display.assert_no_error(None);
+}
+
+/// The outputs can be listed in any order: each color is written by the output of its name,
+/// whatever its location. OpenGL ES only accepts the color attachment n as the draw buffer n.
+#[test]
+fn multioutput_in_another_order() {
+    use safegl::framebuffer::MultiOutputFrameBuffer;
+
+    let display = support::build_display();
+    let program = safegl::program!(&display,
+        330 => {
+            vertex: "#version 330 core
+                in vec2 position;
+                void main() { gl_Position = vec4(position, 0.0, 1.0); }",
+            fragment: "#version 330 core
+                layout(location = 0) out vec4 first;
+                layout(location = 1) out vec4 second;
+                void main() {
+                    first = vec4(1.0, 0.0, 0.0, 1.0);
+                    second = vec4(0.0, 1.0, 0.0, 1.0);
+                }",
+        },
+        300 es => {
+            vertex: "#version 300 es
+                in vec2 position;
+                void main() { gl_Position = vec4(position, 0.0, 1.0); }",
+            fragment: "#version 300 es
+                precision mediump float;
+                layout(location = 0) out vec4 first;
+                layout(location = 1) out vec4 second;
+                void main() {
+                    first = vec4(1.0, 0.0, 0.0, 1.0);
+                    second = vec4(0.0, 1.0, 0.0, 1.0);
+                }",
+        },
+    )
+    .unwrap();
+    let (vb, ib) = support::build_rectangle_vb_ib(&display);
+    let first = safegl::Texture2d::empty(&display, 4, 4).unwrap();
+    let second = safegl::Texture2d::empty(&display, 4, 4).unwrap();
+    let mut framebuffer =
+        MultiOutputFrameBuffer::new(&display, [("second", &second), ("first", &first)]).unwrap();
+    framebuffer.clear_color(0.0, 0.0, 0.0, 0.0);
+    framebuffer
+        .draw(&vb, &ib, &program, &safegl::uniforms::EmptyUniforms, &Default::default())
+        .unwrap();
+
+    let read = |texture: &safegl::Texture2d| {
+        let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read().unwrap();
+        data[2][2]
+    };
+    assert_eq!(read(&first), (255, 0, 0, 255));
+    assert_eq!(read(&second), (0, 255, 0, 255));
+
+    display.assert_no_error(None);
+}
+
+/// A `DefaultFramebuffer` draws into the color buffer it was given, and blits from it.
+#[test]
+fn default_framebuffer_buffers() {
+    use safegl::framebuffer::{
+        DefaultFramebuffer, DefaultFramebufferAttachment, DefaultFramebufferAttachmentMissingError,
+    };
+    use safegl::uniforms::MagnifySamplerFilter;
+    use safegl::BlitTarget;
+
+    let display = support::build_display();
+    let mut back =
+        DefaultFramebuffer::new(&display, DefaultFramebufferAttachment::BackLeft).unwrap();
+    let front = DefaultFramebuffer::new(&display, DefaultFramebufferAttachment::FrontLeft);
+    if support::is_gles(&display) {
+        assert_eq!(front.err(), Some(DefaultFramebufferAttachmentMissingError));
+        return;
+    }
+    // contexts without stereoscopy have no right buffers
+    let stereo = unsafe {
+        use safegl::glow::HasContext;
+        display.glow_context().get_parameter_bool(safegl::glow::STEREO)
+    };
+    if !stereo {
+        let right = DefaultFramebuffer::new(&display, DefaultFramebufferAttachment::BackRight);
+        assert!(right.is_err());
+    }
+    // the front buffer of most window surfaces of EGL doesn't exist
+    let Ok(mut front) = front else {
+        return;
+    };
+
+    back.clear_color(1.0, 0.0, 0.0, 1.0);
+    front.clear_color(0.0, 1.0, 0.0, 1.0);
+    let copy = |source: &DefaultFramebuffer| {
+        let target = safegl::Texture2d::empty(&display, 4, 4).unwrap();
+        source
+            .blit_whole_color_to(
+                &target.as_surface(),
+                &BlitTarget {
+                    left: 0,
+                    bottom: 0,
+                    width: 4,
+                    height: 4,
+                },
+                MagnifySamplerFilter::Nearest,
+            )
+            .unwrap();
+        let data: Vec<Vec<(u8, u8, u8, u8)>> = target.read().unwrap();
+        data[0][0]
+    };
+    assert_eq!(copy(&front), (0, 255, 0, 255));
+    assert_eq!(copy(&back), (255, 0, 0, 255));
+
+    display.assert_no_error(None);
+}
+
+/// Render buffers can be outputs of a framebuffer with several outputs, like textures.
+#[test]
+fn multioutput_render_buffers() {
+    use safegl::framebuffer::{MultiOutputFrameBuffer, RenderBuffer, SimpleFrameBuffer};
+    use safegl::texture::UncompressedFloatFormat;
+
+    let display = support::build_display();
+    let first = RenderBuffer::new(&display, UncompressedFloatFormat::U8U8U8U8, 4, 4).unwrap();
+    let second = RenderBuffer::new(&display, UncompressedFloatFormat::U8U8U8U8, 4, 4).unwrap();
+    let framebuffer =
+        MultiOutputFrameBuffer::new(&display, [("first", &first), ("second", &second)]).unwrap();
+    framebuffer.clear_output("second", [0.0f32, 1.0, 0.0, 1.0]).unwrap();
+
+    // the render buffer is read through a blit to a texture
+    let target = safegl::Texture2d::empty(&display, 4, 4).unwrap();
+    SimpleFrameBuffer::new(&display, &second)
+        .unwrap()
+        .blit_whole_color_to(
+            &target.as_surface(),
+            &safegl::BlitTarget {
+                left: 0,
+                bottom: 0,
+                width: 4,
+                height: 4,
+            },
+            safegl::uniforms::MagnifySamplerFilter::Nearest,
+        )
+        .unwrap();
+    let read: Vec<Vec<(u8, u8, u8, u8)>> = target.read().unwrap();
+    assert_eq!(read[0][0], (0, 255, 0, 255));
     display.assert_no_error(None);
 }

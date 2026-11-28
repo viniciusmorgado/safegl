@@ -2,12 +2,17 @@
 extern crate safegl;
 
 use glow::HasContext;
-use safegl::framebuffer::{ExternalFramebuffer, InvalidateAttachments, SimpleFrameBuffer};
+#[cfg(any(safegl_gl43, safegl_gles30))]
+use safegl::framebuffer::InvalidateAttachments;
+use safegl::framebuffer::{ExternalFramebuffer, SimpleFrameBuffer};
 use safegl::{GlObject, Surface, Texture2d};
 
 mod support;
 
-type Display = safegl::Display<safegl::glutin::surface::WindowSurface>;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+type Display = support::Backend;
 
 const SIZE: u32 = 4;
 
@@ -34,7 +39,7 @@ fn foreign_framebuffer(display: &Display, texture: &Texture2d) -> glow::Framebuf
 }
 
 fn pixel(texture: &Texture2d) -> (u8, u8, u8, u8) {
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read().unwrap();
     data[1][1]
 }
 
@@ -78,6 +83,7 @@ fn draw_and_clear() {
     );
     assert!(matches!(result, Err(safegl::DrawError::NoDepthBuffer)));
 
+    #[cfg(any(safegl_gl43, safegl_gles30))]
     target.invalidate(InvalidateAttachments::ALL);
     display.assert_no_error(None);
 }
@@ -99,7 +105,7 @@ fn blit_to_and_from() {
             height: SIZE as i32,
         },
         safegl::uniforms::MagnifySamplerFilter::Nearest,
-    );
+    ).unwrap();
     assert_eq!(pixel(&foreign), (0, 255, 0, 255));
 
     let copy = Texture2d::empty(&display, SIZE, SIZE).unwrap();
@@ -112,7 +118,7 @@ fn blit_to_and_from() {
             height: SIZE as i32,
         },
         safegl::uniforms::MagnifySamplerFilter::Nearest,
-    );
+    ).unwrap();
     assert_eq!(pixel(&copy), (0, 255, 0, 255));
 
     display.assert_no_error(None);

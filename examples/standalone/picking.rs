@@ -255,7 +255,8 @@ impl ApplicationContext for Application {
                 .first_layer()
                 .into_image(None)
                 .unwrap()
-                .raw_clear_buffer([0u32, 0, 0, 0]);
+                .raw_clear_buffer([0u32, 0, 0, 0])
+                .unwrap();
 
             let mut picking_target = safegl::framebuffer::SimpleFrameBuffer::with_depth_buffer(
                 display,
@@ -268,7 +269,7 @@ impl ApplicationContext for Application {
                 .draw(
                     (
                         &self.vertex_buffer,
-                        per_instance_buffer.per_instance().unwrap(),
+                        per_instance_buffer.per_instance(),
                     ),
                     &safegl::index::NoIndices(safegl::index::PrimitiveType::TrianglesList),
                     &self.picking_program,
@@ -281,7 +282,7 @@ impl ApplicationContext for Application {
             .draw(
                 (
                     &self.vertex_buffer,
-                    per_instance_buffer.per_instance().unwrap(),
+                    per_instance_buffer.per_instance(),
                 ),
                 &safegl::index::NoIndices(safegl::index::PrimitiveType::TrianglesList),
                 &self.program,
@@ -313,7 +314,8 @@ impl ApplicationContext for Application {
                     .first_layer()
                     .into_image(None)
                     .unwrap()
-                    .raw_read_to_pixel_buffer(&read_target, &self.picking_pbo);
+                    .raw_read_to_pixel_buffer(&read_target, &self.picking_pbo)
+                    .unwrap();
             } else {
                 self.picking_pbo.write(&[0]);
             }

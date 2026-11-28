@@ -6,38 +6,29 @@ use safegl::Surface;
 
 mod support;
 
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 macro_rules! create_program {
     ($display:expr, $glsl_ty:expr, $glsl_value:expr) => {{
-        let program = safegl::Program::from_source(
+        let header = if support::is_gles(&$display) {
+            "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+        } else {
+            "#version 330\n"
+        };
+        safegl::Program::from_source(
             &$display,
-            "
-                    #version 110
-
-                    attribute vec2 position;
-
-                    void main() {
-                        gl_Position = vec4(position, 0.0, 1.0);
-                    }
-                ",
             &format!(
-                "
-                    #version 130
-
-                    out {} color;
-
-                    void main() {{
-                        color = {};
-                    }}
-                ",
-                $glsl_ty, $glsl_value
+                "{}in vec2 position;\nvoid main() {{ gl_Position = vec4(position, 0.0, 1.0); }}",
+                header
+            ),
+            &format!(
+                "{}out {} color;\nvoid main() {{ color = {}; }}",
+                header, $glsl_ty, $glsl_value
             ),
             None,
-        );
-
-        match program {
-            Ok(p) => p,
-            Err(_) => return,
-        }
+        )
+        .unwrap()
     }};
 }
 
@@ -57,7 +48,7 @@ macro_rules! draw_and_validate {
 
         $display.assert_no_error(None);
 
-        let data: Vec<Vec<(u8, u8, u8, u8)>> = $texture.read();
+        let data: Vec<Vec<(u8, u8, u8, u8)>> = $texture.read().unwrap();
         for row in data.iter() {
             for pixel in row.iter() {
                 assert_eq!(pixel, &$rust_value);
@@ -121,11 +112,12 @@ texture_draw_test!(
     "vec4(1.0, 0.0, 1.0, 0.0)",
     (255, 0, 255, 0)
 );
+// a format that every API renders to: the test is about a texture that SafeGL doesn't own
 unowned_draw_test!(
     texture_2d_draw_unowned,
     Texture2d,
     UncompressedFloatFormat,
-    F32F32F32F32,
+    U8U8U8U8,
     [1024, 1024],
     "vec4",
     "vec4(1.0, 0.0, 1.0, 0.0)",

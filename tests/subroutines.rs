@@ -1,3 +1,5 @@
+#![cfg(safegl_desktop)]
+
 #[macro_use]
 extern crate safegl;
 
@@ -8,6 +10,9 @@ use safegl::DrawError;
 use safegl::Surface;
 
 mod support;
+
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
 
 #[derive(Copy, Clone)]
 struct Vertex {
@@ -102,7 +107,7 @@ fn subroutine_bindings_simple() {
         .draw(&vb, &indices, &program, &uniforms, &Default::default())
         .unwrap();
 
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read().unwrap();
 
     assert_eq!(data[0][0], (0, 0, 255, 255));
     assert_eq!(data.last().unwrap().last().unwrap(), &(0, 0, 255, 255));
@@ -118,7 +123,7 @@ fn subroutine_bindings_simple() {
         .draw(&vb, &indices, &program, &uniforms, &Default::default())
         .unwrap();
 
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read().unwrap();
 
     assert_eq!(data[0][0], (255, 0, 0, 255));
     assert_eq!(data.last().unwrap().last().unwrap(), &(255, 0, 0, 255));
@@ -133,6 +138,10 @@ fn subroutine_bindings_explicit_location() {
         println!("Backend does not support subroutines");
         return;
     };
+    // the shader gives the location through the extension, which OpenGL 4.3 has
+    if !support::extensions(&display).gl_arb_explicit_uniform_location {
+        return;
+    }
 
     let program = program!(&display,
         150 => {
@@ -214,7 +223,7 @@ fn subroutine_bindings_explicit_location() {
         .draw(&vb, &indices, &program, &uniforms, &Default::default())
         .unwrap();
 
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read().unwrap();
 
     assert_eq!(data[0][0], (0, 0, 255, 255));
     assert_eq!(data.last().unwrap().last().unwrap(), &(0, 0, 255, 255));
@@ -230,7 +239,7 @@ fn subroutine_bindings_explicit_location() {
         .draw(&vb, &indices, &program, &uniforms, &Default::default())
         .unwrap();
 
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read().unwrap();
 
     assert_eq!(data[0][0], (255, 0, 0, 255));
     assert_eq!(data.last().unwrap().last().unwrap(), &(255, 0, 0, 255));
@@ -240,11 +249,7 @@ fn subroutine_bindings_explicit_location() {
 
 // Start of more complex tests with multiple uniforms and such.
 
-fn build_program_complex<
-    T: glutin::surface::SurfaceTypeTrait + glutin::surface::ResizeableSurface + 'static,
->(
-    display: &safegl::Display<T>,
-) -> safegl::Program {
+fn build_program_complex(display: &support::Backend) -> safegl::Program {
     let program = program!(display,
         150 => {
             vertex: "
@@ -351,7 +356,7 @@ fn subroutine_bindings_multi() {
         .draw(&vb, &indices, &program, &uniforms, &Default::default())
         .unwrap();
 
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read().unwrap();
 
     assert_eq!(data[0][0], (0, 0, 255, 255));
     assert_eq!(data.last().unwrap().last().unwrap(), &(0, 0, 255, 255));
@@ -368,7 +373,7 @@ fn subroutine_bindings_multi() {
         .draw(&vb, &indices, &program, &uniforms, &Default::default())
         .unwrap();
 
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read().unwrap();
 
     assert_eq!(data[0][0], (0, 0, 255, 255));
     assert_eq!(data.last().unwrap().last().unwrap(), &(0, 0, 255, 255));

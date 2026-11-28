@@ -78,6 +78,7 @@ pub struct SimpleWindowBuilder {
     attributes: WindowAttributes,
     config_template_builder: ConfigTemplateBuilder,
     context_attributes_builder: Option<ContextAttributesBuilder>,
+    robustness: Option<glutin::context::Robustness>,
     vsync: bool,
 }
 
@@ -90,6 +91,7 @@ impl SimpleWindowBuilder {
                 .with_inner_size(winit::dpi::PhysicalSize::new(800, 480)),
             config_template_builder: ConfigTemplateBuilder::new(),
             context_attributes_builder: None,
+            robustness: None,
             vsync: true,
         }
     }
@@ -126,13 +128,27 @@ impl SimpleWindowBuilder {
         self
     }
 
-    /// Can be used to configure OpenGL version and mode (core vs compatibility).
-    /// If this is not set, the builder requests the newest context version of the compiled tier.
+    /// Can be used to configure the OpenGL version and the other context attributes. Desktop
+    /// OpenGL contexts must use the core profile, the only one that SafeGL accepts.
+    /// If this is not set, the builder requests the versions of the selected levels: see
+    /// `level_context_apis`.
     pub fn with_context_attributes_builder(
         mut self,
         context_attributes_builder: ContextAttributesBuilder,
     ) -> Self {
         self.context_attributes_builder = Some(context_attributes_builder);
+        self
+    }
+
+    /// Requests a context with the given robustness: robust buffer access, with or without
+    /// being lost on GPU resets, or no error checking (`Robustness::NoError`).
+    ///
+    /// The context is created without robustness if the driver doesn't have it.
+    /// `Capabilities::robustness` and `Capabilities::reset_notification` tell what the context
+    /// has. This applies to the contexts of the selected levels: a builder given to
+    /// `with_context_attributes_builder` has its own robustness.
+    pub fn with_robustness(mut self, robustness: glutin::context::Robustness) -> Self {
+        self.robustness = Some(robustness);
         self
     }
 
@@ -200,17 +216,25 @@ impl SimpleWindowBuilder {
             .window_handle()
             .expect("couldn't obtain raw window handle");
 
-        // Without a user-provided builder, try the context versions of SafeGL's tier in order
+        // Without a user-provided builder, try the versions of the selected levels in order, with
+        // the requested robustness and then without it
         let attribute_candidates = match self.context_attributes_builder {
             Some(builder) => vec![builder.build(Some(window_handle.into()))],
-            None => super::tier_context_apis()
-                .into_iter()
-                .map(|api| {
-                    ContextAttributesBuilder::new()
-                        .with_context_api(api)
-                        .build(Some(window_handle.into()))
-                })
-                .collect(),
+            None => {
+                let robustness = self.robustness.into_iter().map(Some).chain([None]);
+                robustness
+                    .flat_map(|robustness| {
+                        super::level_context_apis().into_iter().map(move |api| {
+                            let builder = super::context_attributes_builder(api);
+                            match robustness {
+                                Some(robustness) => builder.with_robustness(robustness),
+                                None => builder,
+                            }
+                        })
+                    })
+                    .map(|builder| builder.build(Some(window_handle.into())))
+                    .collect()
+            }
         };
 
         let not_current_context = attribute_candidates
@@ -221,7 +245,7 @@ impl SimpleWindowBuilder {
                     .create_context(&gl_config, context_attributes)
                     .ok()
             })
-            .expect("failed to create context");
+            .unwrap_or_else(|| panic!("{}", super::level_context_error(cfg!(target_os = "macos"))));
 
         let current_context = not_current_context.make_current(&surface).unwrap();
 

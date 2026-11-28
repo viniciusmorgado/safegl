@@ -3,6 +3,9 @@ extern crate safegl;
 
 mod support;
 
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 #[test]
 fn texture_2d_write() {
     let display = support::build_display();
@@ -25,9 +28,9 @@ fn texture_2d_write() {
             height: 1,
         },
         vec![vec![(128u8, 64u8, 2u8)]],
-    );
+    ).unwrap();
 
-    let read_back: Vec<Vec<(u8, u8, u8, u8)>> = texture.read();
+    let read_back: Vec<Vec<(u8, u8, u8, u8)>> = texture.read().unwrap();
     assert_eq!(read_back[0][0], (0, 1, 2, 255));
     assert_eq!(read_back[0][1], (4, 8, 16, 255));
     assert_eq!(read_back[1][0], (32, 64, 128, 255));

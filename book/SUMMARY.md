@@ -18,3 +18,7 @@
 - [Normal mapping](tuto-14-wall.md)
 - [Performance](perf-intro.md)
 - [Synchronization](perf-sync.md)
+- [OpenGL 4.6 coverage](opengl-4.6.md)
+- [OpenGL 4.0 to 4.5 drivers](opengl-4.0-4.5.md)
+- [WebGL 2](webgl-2.md)
+- [OpenGL ES 3.0 to 3.2 devices](opengl-es.md)

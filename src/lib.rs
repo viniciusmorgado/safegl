@@ -1,5 +1,5 @@
 /*!
-Easy-to-use, high-level, OpenGL3+ wrapper.
+Easy-to-use, high-level wrapper of OpenGL 4.0 to 4.6, OpenGL ES 3.0 to 3.2 and WebGL 2.
 
 SafeGL is based on glutin - a cross-platform crate for building an OpenGL window and handling
 application events.
@@ -32,6 +32,27 @@ meaning that you can't pass it to another thread.
 
 The display has ownership of both the window and context, and also provides some methods related to
 domains such as events handling.
+
+# Levels
+
+The API that SafeGL compiles is chosen with a Cargo feature per version, its level:
+
+ - desktop OpenGL, core profile: `gl40`, `gl41`, `gl42`, `gl43`, `gl44`, `gl45` and `gl46`;
+ - OpenGL ES: `gles30`, `gles31` and `gles32`;
+ - browsers: `webgl`, for WebGL 2 on `wasm32-unknown-unknown`.
+
+A level is a ceiling: the functions, types and fields of the versions above it don't compile,
+and those of its chain up to it do. At most one desktop level and one OpenGL ES level can be
+selected, to run on both; without any level, the level is `gl40`. A desktop OpenGL level gives
+the API that only exists in desktop OpenGL, and an OpenGL ES level the API that only exists in
+OpenGL ES. The documentation of an item that needs a level shows its condition: `safegl_gl43`
+means the `gl43` level or a higher one, `safegl_gles31` the `gles31` level or a higher one,
+`safegl_desktop` any desktop OpenGL level and `safegl_webgl` the `webgl` level.
+
+Whatever the level, SafeGL runs on the core profile of OpenGL 4.0 and above, and on OpenGL ES 3.0
+and above, and refuses other contexts. Extensions keep their checks at runtime, and the levels
+only remove what a version can't have. With glutin, `backend::glutin::level_context_apis` gives the
+versions to request when creating a context.
 
 # Overview
 
@@ -69,7 +90,18 @@ result to the user.
    or one or several references to vertex buffers wrapped inside a `PerInstance` struct. See the
    `vertex` module for more infos.
  - **Memory barriers**: Calling `glMemoryBarrier` is automatically handled by SafeGL, however you
-   still need to call `memoryBarrier()` in your GLSL code in some situations.
+   still need to call `memoryBarrier()` in your GLSL code in some situations. SafeGL records the
+   buffers that shaders may write (storage buffers and atomic counters) and the textures they
+   write through image units, and before the next access to one of them calls the barrier of
+   that access: `VERTEX_ATTRIB_ARRAY` for vertex buffers, `ELEMENT_ARRAY` for index buffers,
+   `UNIFORM` for uniform blocks, `TEXTURE_FETCH` for sampled textures and buffer textures,
+   `SHADER_IMAGE_ACCESS` for image units, `COMMAND` for indirect draws, draw counts and
+   dispatches, `PIXEL_BUFFER` for pixel buffers, `TEXTURE_UPDATE` for texture uploads, downloads,
+   clears, copies and mipmap generation, `BUFFER_UPDATE` for buffer uploads, reads, clears,
+   copies and mappings, `FRAMEBUFFER` for textures drawn to or read through framebuffers,
+   `TRANSFORM_FEEDBACK` for transform feedback buffers, `ATOMIC_COUNTER` and `SHADER_STORAGE` for
+   their buffers, `QUERY_BUFFER` for query results written to buffers, and
+   `CLIENT_MAPPED_BUFFER` for persistent mappings, which then wait for the barrier.
  - **Programs**: See the `program` module.
  - **Query objects**: The corresponding structs are in the `draw_parameters` module. They are
    passed as draw parameters.
@@ -108,41 +140,53 @@ result to the user.
     clippy::wrong_self_convention,
 )]
 
-// macOS stops at OpenGL 4.1, so the 4.6 tier must never be compiled there.
-#[cfg(all(target_os = "macos", feature = "gl46"))]
-compile_error!(
-    "SafeGL: the `gl46` feature is not available on macOS, which supports OpenGL 4.1 at most. \
-     Use `default-features = false` and enable the `gl41` feature instead."
-);
-
-// WebGL 2 is the `gles30` tier, and the browser backend lives behind the `webgl` feature.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "gl41"))]
-compile_error!(
-    "SafeGL: WebGL 2 only supports the `gles30` tier. \
-     Use `default-features = false, features = [\"webgl\"]`."
-);
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "webgl")))]
-compile_error!("SafeGL: building for the browser requires the `webgl` feature.");
+// the errors of the selected levels, see `build/levels.rs`
+include!(concat!(env!("OUT_DIR"), "/levels.rs"));
 
 #[cfg(feature = "glutin")]
 pub use crate::backend::glutin::glutin;
 #[cfg(feature = "simple_window_builder")]
 pub use crate::backend::winit;
-pub use crate::context::{Capabilities, ExtensionsList, Profile};
+pub use crate::context::GraphicsResetStatus;
+pub use crate::context::{
+    Capabilities, ExtensionsList, Limits, ProvokingVertexConvention, QueryCounterBits,
+    ReleaseBehavior, ResetNotificationStrategy, StageLimits,
+};
+#[cfg(safegl_gl43)]
+#[cfg_attr(docsrs, doc(cfg(safegl_gl43)))]
+pub use crate::context::{
+    ColorEncoding, ComponentType, FormatComponents, FormatInfo, FormatInfoNotSupportedError,
+    FormatSupport, FormatTarget, ImageCompatibility, ImageFormatClass, SimultaneousUse,
+    StageSupport, ViewClass,
+};
+pub use crate::draw_parameters::OutputState;
+#[cfg(safegl_desktop)]
+#[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+pub use crate::draw_parameters::LogicOp;
+#[cfg(safegl_desktop)]
+#[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+pub use crate::draw_parameters::PointCoordOrigin;
+#[cfg(any(safegl_gl41, safegl_gles32))]
+#[cfg_attr(docsrs, doc(cfg(any(safegl_gl41, safegl_gles32))))]
+pub use crate::draw_parameters::ViewportState;
+#[cfg(safegl_desktop)]
+#[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+pub use crate::draw_parameters::PolygonMode;
+#[cfg(safegl_desktop)]
+#[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
 pub use crate::draw_parameters::Smooth;
 pub use crate::draw_parameters::{
-    BackfaceCullingMode, Blend, BlendingFunction, LinearBlendingFactor,
+    AdvancedBlending, BackfaceCullingMode, Blend, BlendingFunction, FrontFace,
+    LinearBlendingFactor,
 };
-pub use crate::draw_parameters::{
-    Depth, DepthTest, DrawParameters, OutputState, PolygonMode, StencilOperation, StencilTest,
-};
+pub use crate::draw_parameters::{Depth, DepthTest, DrawParameters, StencilOperation, StencilTest};
 pub use crate::index::IndexBuffer;
 pub use crate::ops::ReadError;
 pub use crate::program::ProgramCreationError::{
     CompilationError, LinkingError, ShaderTypeNotSupported,
 };
-pub use crate::program::{Program, ProgramCreationError};
-pub use crate::sync::{LinearSyncFence, SyncFence};
+pub use crate::program::{PendingProgram, Program, ProgramCreationError};
+pub use crate::sync::{LinearSyncFence, SyncFence, SyncWaitResult};
 pub use crate::texture::Texture2d;
 pub use crate::version::{get_supported_glsl_version, Api, Version};
 pub use crate::vertex::{Vertex, VertexBuffer, VertexFormat};
@@ -173,6 +217,8 @@ pub mod draw_parameters;
 pub mod field;
 pub mod framebuffer;
 pub mod index;
+#[cfg(unix)]
+pub mod interop;
 pub mod pixel_buffer;
 pub mod program;
 pub mod texture;
@@ -262,20 +308,25 @@ trait BufferExt {
 
     /// Makes sure that the buffer is bound to the `GL_QUERY_BUFFER` and calls
     /// `glMemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT)` if necessary.
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     fn prepare_and_bind_for_query(&self, _: &mut CommandContext<'_>);
 
     /// Makes sure that nothing is bound to `GL_QUERY_BUFFER`.
-    #[cfg(feature = "gl46")]
+    #[cfg(safegl_gl44)]
     fn unbind_query(_: &mut CommandContext<'_>);
 
     /// Makes sure that the buffer is bound to the `GL_DRAW_INDIRECT_BUFFER` and calls
     /// `glMemoryBarrier(GL_COMMAND_BARRIER_BIT)` if necessary.
     fn prepare_and_bind_for_draw_indirect(&self, _: &mut CommandContext<'_>);
 
+    /// Makes sure that the buffer is bound to the `GL_PARAMETER_BUFFER` and calls
+    /// `glMemoryBarrier(GL_COMMAND_BARRIER_BIT)` if necessary.
+    #[cfg(safegl_gl46)]
+    fn prepare_and_bind_for_parameter(&self, _: &mut CommandContext<'_>);
+
     /// Makes sure that the buffer is bound to the `GL_DISPATCH_INDIRECT_BUFFER` and calls
     /// `glMemoryBarrier(GL_COMMAND_BARRIER_BIT)` if necessary.
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     fn prepare_and_bind_for_dispatch_indirect(&self, _: &mut CommandContext<'_>);
 
     /// Makes sure that the buffer is bound to the indexed `GL_UNIFORM_BUFFER` point and calls
@@ -284,7 +335,7 @@ trait BufferExt {
 
     /// Makes sure that the buffer is bound to the indexed `GL_SHARED_STORAGE_BUFFER` point and calls
     /// `glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT)` if necessary.
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl43, safegl_gles31))]
     fn prepare_and_bind_for_shared_storage(
         &self,
         _: &mut CommandContext<'_>,
@@ -293,7 +344,7 @@ trait BufferExt {
 
     /// Makes sure that the buffer is bound to the indexed `GL_ATOMIC_COUNTER_BUFFER` point and calls
     /// `glMemoryBarrier(GL_ATOMIC_COUNTER_BARRIER_BIT)` if necessary.
-    #[cfg(feature = "gl46")]
+    #[cfg(any(safegl_gl42, safegl_gles31))]
     fn prepare_and_bind_for_atomic_counter(
         &self,
         _: &mut CommandContext<'_>,
@@ -327,6 +378,9 @@ trait ContextExt {
 
 /// Internal trait for programs.
 trait ProgramExt {
+    /// Returns the context that created the program.
+    fn get_context(&self) -> &Context;
+
     /// Calls `glUseProgram` and enables/disables `GL_PROGRAM_POINT_SIZE` and
     /// `GL_FRAMEBUFFER_SRGB`.
     fn use_program(&self, ctxt: &mut context::CommandContext<'_>);
@@ -365,6 +419,13 @@ trait ProgramExt {
 
     fn get_uniform(&self, name: &str) -> Option<&program::Uniform>;
 
+    /// Returns the active uniforms of the program, which aren't in blocks.
+    fn get_uniforms(&self) -> &HashMap<String, program::Uniform, BuildHasherDefault<FnvHasher>>;
+
+    /// Returns true if a value was given to the uniform at `location` since the program was
+    /// created. OpenGL keeps the values of the uniforms of a program between draw commands.
+    fn is_uniform_set(&self, location: gl::types::GLint) -> bool;
+
     fn get_uniform_blocks(
         &self,
     ) -> &HashMap<String, program::UniformBlock, BuildHasherDefault<FnvHasher>>;
@@ -388,21 +449,22 @@ trait QueryExt {
 
     fn end_time_elapsed_query(ctxt: &mut CommandContext<'_>);
 
-    fn end_primitives_generated_query(ctxt: &mut CommandContext<'_>);
-
-    fn end_transform_feedback_primitives_written_query(ctxt: &mut CommandContext<'_>);
-
+    #[cfg(safegl_desktop)]
     fn begin_conditional_render(
         &self,
         ctxt: &mut CommandContext<'_>,
         wait: bool,
         per_region: bool,
+        inverted: bool,
     ) -> Result<(), DrawError>;
 
     fn end_conditional_render(ctxt: &mut CommandContext<'_>);
 
     /// Returns true if the query has never been used.
     fn is_unused(&self) -> bool;
+
+    /// Returns the context that created the query.
+    fn get_context(&self) -> &Context;
 }
 
 /// Internal trait for textures.
@@ -428,6 +490,28 @@ trait TextureExt {
     fn is_integer(&self) -> bool {
         false
     }
+
+    /// Returns true if the filters of the texture itself, used without a sampler, can sample it
+    /// when it is integer.
+    fn has_integer_filters(&self) -> bool {
+        true
+    }
+
+    /// Returns true if sampling the texture reads depths: a depth texture, or a depth-stencil
+    /// texture that isn't in stencil mode.
+    fn is_depth(&self) -> bool {
+        false
+    }
+
+    /// Returns true if the texture has a format of 32-bit floats.
+    fn is_float32(&self) -> bool {
+        false
+    }
+
+    /// The levels that sampling the texture reads, from the first to the second included.
+    fn sampled_levels(&self) -> (u32, u32) {
+        (0, u32::MAX)
+    }
 }
 
 /// Ways a texture could possibly be accessed after being written to in a shader via an image unit
@@ -438,8 +522,9 @@ enum TextureAccess {
     ImageUnit { will_write: bool },
     /// Texture being used as a framebuffer object
     Framebuffer,
-    /// Texture being cleared or copied with `glClearTexImage` or `glCopyImageSubData`
-    #[cfg(feature = "gl46")]
+    /// Texture whose images are written, read, cleared, copied or generated by OpenGL commands
+    /// (`glTexSubImage*`, `glGetTexImage`, `glClearTexImage`, `glCopyImageSubData`,
+    /// `glGenerateMipmap`)
     Update,
 }
 
@@ -456,41 +541,34 @@ trait TextureMipmapExt {
         height: Option<u32>,
         depth: Option<u32>,
         regen_mipmaps: bool,
-    ) -> Result<(), ()>
-    // TODO return a better Result!?
+    ) -> Result<(), texture::UploadError>
     where
         P: Send + Copy + Clone + 'a;
 
     fn download_compressed_data(&self) -> Option<(image_format::ClientFormatAny, Vec<u8>)>;
 }
 
-/// Internal trait for transform feedback sessions.
-trait TransformFeedbackSessionExt {
-    /// Updates the state of OpenGL to make the transform feedback session current.
+/// Internal trait for transform feedback objects.
+trait TransformFeedbackExt {
+    /// Returns the context of the object.
+    fn get_context(&self) -> &Rc<Context>;
+
+    /// Returns the program whose outputs the object captures.
+    fn get_program_id(&self) -> glow::Program;
+
+    /// Returns true if the object captures and isn't paused, so that a draw continues it.
+    fn is_recording(&self, _: &CommandContext<'_>) -> bool;
+
+    /// Begins the capture of the object, or resumes it, after pausing the one that records.
     ///
     /// The second parameter must be the primitive type of the input vertex data.
-    fn bind(&self, _: &mut CommandContext<'_>, _: index::PrimitiveType);
+    fn bind(&self, _: &mut CommandContext<'_>, _: index::PrimitiveType) -> Result<(), DrawError>;
 
-    /// Ensures that transform feedback is disabled.
-    fn unbind(_: &mut CommandContext<'_>);
+    /// Pauses the capture that records, if one does: the program can't change while it records.
+    fn pause(_: &mut CommandContext<'_>);
 
-    /// Ensures that a buffer isn't used by transform feedback.
+    /// Ensures that a buffer isn't written by transform feedback.
     fn ensure_buffer_out_of_transform_feedback(_: &mut CommandContext<'_>, _: glow::Buffer);
-}
-
-/// Internal trait for uniforms handling.
-trait UniformsExt {
-    /// Binds the uniforms to a given program.
-    ///
-    /// Will replace texture and buffer bind points.
-    fn bind_uniforms<'a, P>(
-        &'a self,
-        _: &mut CommandContext<'_>,
-        _: &P,
-        _: &mut buffer::FenceInserters<'a>,
-    ) -> Result<(), DrawError>
-    where
-        P: ProgramExt;
 }
 
 /// A raw value of a uniform. "Raw" means that it's passed directly with `glUniform`. Textures
@@ -532,20 +610,57 @@ pub enum RawUniformValue {
     UnsignedIntVec4([gl::types::GLuint; 4]),
 
     // Double precision primitives
+    #[cfg(safegl_desktop)]
     Double(gl::types::GLdouble),
+    #[cfg(safegl_desktop)]
     DoubleMat2([[gl::types::GLdouble; 2]; 2]),
+    #[cfg(safegl_desktop)]
     DoubleMat3([[gl::types::GLdouble; 3]; 3]),
+    #[cfg(safegl_desktop)]
     DoubleMat4([[gl::types::GLdouble; 4]; 4]),
+    /// Column-major matrix with 2 columns and 3 rows.
+    #[cfg(safegl_desktop)]
+    DoubleMat2x3([[gl::types::GLdouble; 3]; 2]),
+    /// Column-major matrix with 2 columns and 4 rows.
+    #[cfg(safegl_desktop)]
+    DoubleMat2x4([[gl::types::GLdouble; 4]; 2]),
+    /// Column-major matrix with 3 columns and 2 rows.
+    #[cfg(safegl_desktop)]
+    DoubleMat3x2([[gl::types::GLdouble; 2]; 3]),
+    /// Column-major matrix with 3 columns and 4 rows.
+    #[cfg(safegl_desktop)]
+    DoubleMat3x4([[gl::types::GLdouble; 4]; 3]),
+    /// Column-major matrix with 4 columns and 2 rows.
+    #[cfg(safegl_desktop)]
+    DoubleMat4x2([[gl::types::GLdouble; 2]; 4]),
+    /// Column-major matrix with 4 columns and 3 rows.
+    #[cfg(safegl_desktop)]
+    DoubleMat4x3([[gl::types::GLdouble; 3]; 4]),
+    #[cfg(safegl_desktop)]
     DoubleVec2([gl::types::GLdouble; 2]),
+    #[cfg(safegl_desktop)]
     DoubleVec3([gl::types::GLdouble; 3]),
+    #[cfg(safegl_desktop)]
     DoubleVec4([gl::types::GLdouble; 4]),
+    #[cfg(safegl_desktop)]
     Int64(gl::types::GLint64),
+    #[cfg(safegl_desktop)]
     Int64Vec2([gl::types::GLint64; 2]),
+    #[cfg(safegl_desktop)]
     Int64Vec3([gl::types::GLint64; 3]),
+    #[cfg(safegl_desktop)]
     Int64Vec4([gl::types::GLint64; 4]),
+    #[cfg(safegl_desktop)]
     UnsignedInt64(gl::types::GLuint64),
+    /// A bindless texture handle, for a `sampler*` uniform declared with
+    /// `layout(bindless_sampler)`.
+    #[cfg(safegl_desktop)]
+    TextureHandle(gl::types::GLuint64),
+    #[cfg(safegl_desktop)]
     UnsignedInt64Vec2([gl::types::GLuint64; 2]),
+    #[cfg(safegl_desktop)]
     UnsignedInt64Vec3([gl::types::GLuint64; 3]),
+    #[cfg(safegl_desktop)]
     UnsignedInt64Vec4([gl::types::GLuint64; 4]),
 }
 
@@ -709,8 +824,12 @@ impl ToGlEnum for BlitMask {
 ///
 /// ## Step 4: Transform feedback (optional)
 ///
-/// TODO:
-/// TODO: talk about `transform_feedback_primitives_written_query` as well
+/// If `transform_feedback` is set, the vertices that leave the vertex processing, by vertex
+/// stream for geometry shaders, are captured in the buffers of a `vertex::TransformFeedback`,
+/// after those of the previous draws with it. The queries of
+/// `transform_feedback_primitives_written_queries` count the primitives that it writes, which
+/// stop once a buffer of their stream is full, and `vertex::CapturedVertices` draws them again
+/// without reading their number back.
 ///
 /// ## Step 5: Vertex post-processing
 ///
@@ -760,7 +879,7 @@ impl ToGlEnum for BlitMask {
 /// width would be big enough for the point to be visible. However this standard behavior is not
 /// respected by nVidia drivers, which show the points anyway.
 ///
-/// If a query has been specified through `primitives_generated_query`, then its value is updated.
+/// If a query has been specified through `primitives_generated_queries`, then its value is updated.
 ///
 /// ## Step 7: Face culling (triangles only)
 ///
@@ -792,12 +911,12 @@ impl ToGlEnum for BlitMask {
 /// The vertex attributes that were interpolated at the previous step are passed to the fragment
 /// shader.
 ///
-/// The fragment shader must return the color to write by setting the value of `gl_FragColor`.
+/// The fragment shader returns the color to write through its output variables (`out vec4`).
 ///
 /// If the target framebuffer has multisampling enabled, then each pixel of the target image is
 /// in turn split into four subpixels. The output of the fragment shader is copied and written into
-/// each subpixel. If `multisampling` in the draw parameters is `true` (its default value), only
-/// subpixels that belong to the triangle are written.
+/// each subpixel. If `multisample.enabled` in the draw parameters is `true` (its default value),
+/// only subpixels that belong to the triangle are written.
 ///
 /// If a query has been specified through `samples_passed_query`, then its value is updated.
 ///
@@ -907,6 +1026,9 @@ pub trait Surface {
     }
 
     /// Clears the color attachment of the target. The color is in sRGB format and is not converted in the target.
+    ///
+    /// OpenGL ES without `GL_EXT_sRGB_write_control` converts it anyway when the target has sRGB
+    /// format, like `clear_color`.
     fn clear_color_srgb(&mut self, red: f32, green: f32, blue: f32, alpha: f32) {
         self.clear(None, Some((red, green, blue, alpha)), true, None, None);
     }
@@ -985,11 +1107,11 @@ pub trait Surface {
     /// documentation for example how to use it.
     ///
     /// See above for what happens exactly on the GPU when you draw.
-    fn draw<'a, 'b, V, I, U>(
+    fn draw<'a, 'b, 'p, V, I, U>(
         &mut self,
         _: V,
         _: I,
-        program: &Program,
+        program: impl Into<crate::program::DrawProgram<'p>>,
         uniforms: &U,
         draw_parameters: &DrawParameters<'_>,
     ) -> Result<(), DrawError>
@@ -1002,11 +1124,12 @@ pub trait Surface {
     #[inline]
     fn blit_from_frame(
         &self,
+        source: &Context,
         source_rect: &Rect,
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
-    ) {
-        self.blit_buffers_from_frame(source_rect, target_rect, filter, BlitMask::color())
+    ) -> Result<(), BlitError> {
+        self.blit_buffers_from_frame(source, source_rect, target_rect, filter, BlitMask::color())
     }
 
     /// Blits from a simple framebuffer.
@@ -1017,7 +1140,7 @@ pub trait Surface {
         source_rect: &Rect,
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
-    ) {
+    ) -> Result<(), BlitError> {
         self.blit_buffers_from_simple_framebuffer(
             source,
             source_rect,
@@ -1035,8 +1158,45 @@ pub trait Surface {
         source_rect: &Rect,
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
-    ) {
+    ) -> Result<(), BlitError> {
         self.blit_buffers_from_multioutput_framebuffer(
+            source,
+            source_rect,
+            target_rect,
+            filter,
+            BlitMask::color(),
+        )
+    }
+
+    /// Copies a rectangle of pixels from layer 0 of a layered framebuffer to this surface.
+    #[inline]
+    fn blit_from_layered_framebuffer(
+        &self,
+        source: &framebuffer::LayeredFrameBuffer<'_>,
+        source_rect: &Rect,
+        target_rect: &BlitTarget,
+        filter: uniforms::MagnifySamplerFilter,
+    ) -> Result<(), BlitError> {
+        self.blit_buffers_from_layered_framebuffer(
+            source,
+            source_rect,
+            target_rect,
+            filter,
+            BlitMask::color(),
+        )
+    }
+
+    /// Copies a rectangle of pixels from a color buffer of the default framebuffer to this
+    /// surface.
+    #[inline]
+    fn blit_from_default_framebuffer(
+        &self,
+        source: &framebuffer::DefaultFramebuffer,
+        source_rect: &Rect,
+        target_rect: &BlitTarget,
+        filter: uniforms::MagnifySamplerFilter,
+    ) -> Result<(), BlitError> {
+        self.blit_buffers_from_default_framebuffer(
             source,
             source_rect,
             target_rect,
@@ -1053,7 +1213,7 @@ pub trait Surface {
         source_rect: &Rect,
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
-    ) {
+    ) -> Result<(), BlitError> {
         self.blit_buffers_from_external_framebuffer(
             source,
             source_rect,
@@ -1066,11 +1226,12 @@ pub trait Surface {
     /// Blits from the default framebuffer.
     fn blit_buffers_from_frame(
         &self,
+        source: &Context,
         source_rect: &Rect,
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
         mask: BlitMask,
-    );
+    ) -> Result<(), BlitError>;
 
     /// Blits from a simple framebuffer.
     fn blit_buffers_from_simple_framebuffer(
@@ -1080,7 +1241,7 @@ pub trait Surface {
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
         mask: BlitMask,
-    );
+    ) -> Result<(), BlitError>;
 
     /// Blits from a multi-output framebuffer.
     fn blit_buffers_from_multioutput_framebuffer(
@@ -1090,7 +1251,7 @@ pub trait Surface {
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
         mask: BlitMask,
-    );
+    ) -> Result<(), BlitError>;
 
     /// Blits from a framebuffer created outside SafeGL.
     ///
@@ -1103,9 +1264,41 @@ pub trait Surface {
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
         mask: BlitMask,
-    ) {
+    ) -> Result<(), BlitError> {
         let _ = (source, source_rect, target_rect, filter, mask);
-        unimplemented!("this surface can't be the target of a blit from an external framebuffer")
+        Err(BlitError::UnsupportedSource)
+    }
+
+    /// Blits from a color buffer of the default framebuffer.
+    ///
+    /// Every surface of SafeGL implements it; the default implementation, for other surfaces,
+    /// returns `BlitError::UnsupportedSource`.
+    fn blit_buffers_from_default_framebuffer(
+        &self,
+        source: &framebuffer::DefaultFramebuffer,
+        source_rect: &Rect,
+        target_rect: &BlitTarget,
+        filter: uniforms::MagnifySamplerFilter,
+        mask: BlitMask,
+    ) -> Result<(), BlitError> {
+        let _ = (source, source_rect, target_rect, filter, mask);
+        Err(BlitError::UnsupportedSource)
+    }
+
+    /// Blits from layer 0 of a layered framebuffer.
+    ///
+    /// Every surface of SafeGL implements it; the default implementation, for other surfaces,
+    /// returns `BlitError::UnsupportedSource`.
+    fn blit_buffers_from_layered_framebuffer(
+        &self,
+        source: &framebuffer::LayeredFrameBuffer<'_>,
+        source_rect: &Rect,
+        target_rect: &BlitTarget,
+        filter: uniforms::MagnifySamplerFilter,
+        mask: BlitMask,
+    ) -> Result<(), BlitError> {
+        let _ = (source, source_rect, target_rect, filter, mask);
+        Err(BlitError::UnsupportedSource)
     }
 
     /// Copies a rectangle of pixels from this surface to another surface.
@@ -1115,18 +1308,24 @@ pub trait Surface {
     /// target areas don't have the same dimensions, the image will be resized to match.
     /// The `filter` parameter is relevant only in this situation.
     ///
-    /// It is possible for the source and the target to be the same surface. However if the
-    /// rectangles overlap, then the behavior is undefined.
+    /// On desktop OpenGL, the source and the target can be the same surface, but the content of
+    /// overlapping rectangles is undefined. OpenGL ES can't blit a surface to itself.
     ///
     /// Note that there is no alpha blending, depth/stencil checking, etc. This function just
     /// copies pixels.
+    ///
+    /// Returns an error if OpenGL can't do the copy: a multisampled source or target with
+    /// rectangles of different sizes, different numbers of samples or different formats, a
+    /// multisampled target on OpenGL ES, integer formats with other formats or with a linear
+    /// filter, or a source from another context.
     fn blit_color<S>(
         &self,
         source_rect: &Rect,
         target: &S,
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
-    ) where
+    ) -> Result<(), BlitError>
+    where
         S: Surface;
 
     /// Copies the entire surface to a target surface. See `blit_color`.
@@ -1136,7 +1335,8 @@ pub trait Surface {
         target: &S,
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
-    ) where
+    ) -> Result<(), BlitError>
+    where
         S: Surface,
     {
         let src_dim = self.get_dimensions();
@@ -1149,9 +1349,13 @@ pub trait Surface {
         self.blit_color(&src_rect, target, target_rect, filter)
     }
 
-    /// Copies the entire surface to the entire target. See `blit_color`.
+    /// Copies the entire surface to the entire target, scaling it if their sizes differ. See
+    /// `blit_color`.
+    ///
+    /// `source.fill(&target, filter)` copies `source` into `target`: to show a texture in the
+    /// window, call `texture.as_surface().fill(&frame, filter)`.
     #[inline]
-    fn fill<S>(&self, target: &S, filter: uniforms::MagnifySamplerFilter)
+    fn fill<S>(&self, target: &S, filter: uniforms::MagnifySamplerFilter) -> Result<(), BlitError>
     where
         S: Surface,
     {
@@ -1177,10 +1381,95 @@ pub trait Surface {
 trait FboAttachments {
     /// Returns the attachments of this framebuffer, or the raw framebuffer it is.
     fn get_attachments(&self) -> fbo::FramebufferTarget<'_>;
+
+    /// Returns the context of the framebuffer.
+    fn get_fbo_context(&self) -> &Context;
 }
 
+/// Error that can happen while blitting.
+///
+/// New variants can be added without a major version, so matches need a wildcard arm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BlitError {
+    /// The source belongs to another context than the target. OpenGL objects can only be used
+    /// with the context that created them.
+    ContextMismatch,
+
+    /// Depth and stencil buffers can only be blitted with the `Nearest` filter.
+    LinearFilterOnDepthStencil,
+
+    /// The target surface can't be the target of a blit from this kind of source. This only
+    /// happens with surfaces implemented outside SafeGL.
+    UnsupportedSource,
+
+    /// The source or the target is multisampled, and the rectangles don't have the same size:
+    /// multisample blits can't scale.
+    ScaledMultisample,
+
+    /// The source and the target are multisampled with different numbers of samples.
+    SampleCountMismatch,
+
+    /// OpenGL ES can't blit to a multisampled target.
+    MultisampleTarget,
+
+    /// The formats of the source and the target can't be blitted: integers and other formats
+    /// can't be blitted to each other, multisample blits need the same color format, and depth
+    /// and stencil buffers need the same format.
+    FormatMismatch,
+
+    /// Integer color buffers can only be blitted with the `Nearest` filter.
+    LinearFilterOnIntegers,
+
+    /// OpenGL ES can't blit a buffer to itself.
+    SameSourceAndTarget,
+
+    /// The source has no color buffer to copy, like an empty framebuffer.
+    NoColorBuffer,
+
+    /// The source or the target is a multiview framebuffer with several views, which blits
+    /// can't read or write (`GL_OVR_multiview2`).
+    Multiview,
+}
+
+impl fmt::Display for BlitError {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let desc = match *self {
+            BlitError::ContextMismatch => {
+                "The source belongs to another context than the target of the blit"
+            }
+            BlitError::LinearFilterOnDepthStencil => {
+                "Depth and stencil buffers can only be blitted with the `Nearest` filter"
+            }
+            BlitError::UnsupportedSource => {
+                "The target surface can't be the target of a blit from this kind of source"
+            }
+            BlitError::ScaledMultisample => "Multisample blits can't scale",
+            BlitError::SampleCountMismatch => {
+                "The source and the target have different numbers of samples"
+            }
+            BlitError::MultisampleTarget => "OpenGL ES can't blit to a multisampled target",
+            BlitError::FormatMismatch => {
+                "The formats of the source and the target can't be blitted to each other"
+            }
+            BlitError::LinearFilterOnIntegers => {
+                "Integer color buffers can only be blitted with the `Nearest` filter"
+            }
+            BlitError::SameSourceAndTarget => "OpenGL ES can't blit a buffer to itself",
+            BlitError::NoColorBuffer => "The source has no color buffer to copy",
+            BlitError::Multiview => "Blits can't read or write several views",
+        };
+        fmt.write_str(desc)
+    }
+}
+
+impl Error for BlitError {}
+
 /// Error that can happen while drawing.
+///
+/// New variants can be added without a major version, so matches need a wildcard arm.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum DrawError {
     /// A depth function has been requested but no depth buffer is available.
     NoDepthBuffer,
@@ -1198,11 +1487,105 @@ pub enum DrawError {
     /// not used by the program.
     AttributeMissing,
 
+    /// A separable program (`program::SeparableProgram`) drawn without a pipeline doesn't have
+    /// both a vertex and a fragment shader.
+    IncompleteProgram,
+
+    /// A constant attribute (`vertex::ConstantAttribute`) is also provided by a vertex buffer, or
+    /// given two constant values, or two members of a vertex format have the same location.
+    AttributeProvidedTwice,
+
+    /// Attributes that share a location with `layout(component = N)` aren't given together.
+    ///
+    /// They read the components of the same attribute array, so a vertex format gives them with
+    /// members of the same vertex buffer, with the same type, placed in the vertex like the
+    /// components that they read: the member of the attribute at component `N` follows the start
+    /// of the location by `N` components. Constant values give them with values of the same
+    /// kind.
+    AttributeComponentsMismatch,
+
+    /// The transform feedback object of the draw lacks buffers of its program: give them all
+    /// with `TransformFeedback::with_buffer`.
+    TransformFeedbackBuffersMissing,
+
+    /// The transform feedback object captures another type of primitives (points, lines or
+    /// triangles) than the draw: a capture keeps the type of its first draw.
+    TransformFeedbackPrimitivesMismatch,
+
+    /// The context was rebuilt since the vertices were captured, and the capture went away with
+    /// the previous context.
+    CapturedVerticesLost,
+
+    /// The vertex sources of a draw of captured vertices have fewer vertices than the largest
+    /// buffer of the capture.
+    CapturedVerticesOutOfBounds,
+
+    /// Drawing captured vertices needs desktop OpenGL, a vertex stream below
+    /// `Limits::max_vertex_streams`, and OpenGL 4.2 or `GL_ARB_transform_feedback_instanced` for
+    /// several instances.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+    CapturedVerticesDrawNotSupported,
+
+    /// The ranges of indices drawn with base vertices
+    /// (`IndexBuffer::ranges_with_base_vertices`) need base vertices, which OpenGL ES has in
+    /// version 3.2, `GL_EXT_draw_elements_base_vertex` and `GL_OES_draw_elements_base_vertex`,
+    /// and WebGL in `WEBGL_draw_instanced_base_vertex_base_instance`.
+    DrawRangesNotSupported,
+
+    /// A range of vertices or indices drawn with one call is outside the vertices source or the
+    /// index buffer.
+    DrawRangeOutOfBounds,
+
+    /// Ranges of vertices or indices drawn with one call can't have several instances.
+    InstancedDrawRangesNotSupported,
+
+    /// Indirect draws aren't supported by the backend: they need OpenGL 4.0 or OpenGL ES 3.1.
+    #[cfg(any(safegl_desktop, safegl_gles31))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles31))))]
+    IndirectDrawsNotSupported,
+
+    /// Drawing several commands of a buffer with one call isn't supported by the backend: it
+    /// needs OpenGL 4.3, `GL_ARB_multi_draw_indirect` or `GL_EXT_multi_draw_indirect`. Draw the
+    /// commands one by one with `command` instead.
+    #[cfg(any(safegl_desktop, safegl_gles31))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles31))))]
+    MultidrawNotSupported,
+
+    /// OpenGL ES doesn't draw indirectly while transform feedback records.
+    #[cfg(any(safegl_desktop, safegl_gles31))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles31))))]
+    IndirectDrawWithTransformFeedback,
+
     /// The viewport's dimensions are not supported by the backend.
     ViewportTooLarge,
 
-    /// The depth range is outside of the `(0, 1)` range.
+    /// The depth range is outside of the `(0, 1)` range, or, on WebGL, its near value is above
+    /// its far value.
     InvalidDepthRange,
+
+    /// The line width isn't positive, or is above 1 pixel on desktop OpenGL, which SafeGL uses
+    /// as forward-compatible contexts do: they have no wide lines.
+    LineWidthNotSupported,
+
+    /// `DrawParameters::base_instance` isn't 0, and the backend doesn't support base instances
+    /// (see `DrawParameters::base_instance`).
+    #[cfg(any(safegl_gl42, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl42, safegl_webgl))))]
+    BaseInstanceNotSupported,
+
+    /// `DrawParameters::base_instance` isn't 0 for a draw that can't take it: the commands of
+    /// multidraw buffers give their own base instance (`base_instance` of each command), and
+    /// captured vertices (`CapturedVertices`) are drawn without one.
+    #[cfg(safegl_gl42)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl42)))]
+    BaseInstanceNotApplicable,
+
+    /// A multidraw reads its number of commands from a buffer, and the backend doesn't support it
+    /// (OpenGL 4.6 or `GL_ARB_indirect_parameters`).
+    #[cfg(safegl_gl46)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl46)))]
+    DrawCountNotSupported,
 
     /// The type of a uniform doesn't match what the program requires.
     UniformTypeMismatch {
@@ -1233,12 +1616,16 @@ pub enum DrawError {
     },
 
     /// Tried to bind a subroutine uniform like a regular uniform value.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
     SubroutineUniformToValue {
         /// Name of the uniform you are trying to bind.
         name: String,
     },
 
     /// Not all subroutine uniforms of a shader stage were set.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
     SubroutineUniformMissing {
         /// Shader stage with missing bindings.
         stage: program::ShaderStage,
@@ -1249,6 +1636,8 @@ pub enum DrawError {
     },
 
     /// A non-existent subroutine was referenced.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
     SubroutineNotFound {
         /// The stage the subroutine was searched for.
         stage: program::ShaderStage,
@@ -1257,19 +1646,37 @@ pub enum DrawError {
     },
 
     /// The number of vertices per patch that has been requested is not supported.
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
     UnsupportedVerticesPerPatch,
 
     /// Trying to use tessellation, but this is not supported by the underlying hardware.
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
     TessellationNotSupported,
 
     /// Using a program which contains tessellation shaders, but without submitting patches.
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
     TessellationWithoutPatches,
 
-    /// The geometry shader of the program takes another kind of primitives than the ones drawn.
-    GeometryShaderInputMismatch,
+    /// Drawing patches with a program that has no tessellation evaluation shader.
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
+    PatchesWithoutTessellation,
 
-    /// Trying to use a sampler, but they are not supported by the backend.
-    SamplersNotSupported,
+    /// The program has no active fragment output with the name of an attachment of the
+    /// `MultiOutputFrameBuffer` drawn upon. Outputs that the shader never writes are removed by
+    /// the compiler.
+    FragmentOutputMissing {
+        /// Name of the output.
+        name: String,
+    },
+
+    /// The geometry shader of the program takes another kind of primitives than the ones drawn.
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
+    GeometryShaderInputMismatch,
 
     /// When you use instancing, all vertices sources must have the same size.
     InstancesCountMismatch,
@@ -1277,59 +1684,163 @@ pub enum DrawError {
     /// If you don't use indices, then all vertices sources must have the same size.
     VerticesSourcesLengthMismatch,
 
-    /// You requested not to draw primitives, but this is not supported by the backend.
-    TransformFeedbackNotSupported,
-
     /// See the documentation of the `draw_parameters` module for infos.
     WrongQueryOperation,
 
     /// You requested smoothing, but this is not supported by the backend.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
     SmoothingNotSupported,
 
     /// The requested provoking vertex is not supported by the backend.
+    #[cfg(any(safegl_desktop, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_webgl))))]
     ProvokingVertexNotSupported,
 
-    /// Discarding rasterizer output isn't supported by the backend.
-    RasterizerDiscardNotSupported,
-
     /// Depth clamping isn't supported by the backend.
+    #[cfg(any(safegl_desktop, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_webgl))))]
     DepthClampNotSupported,
 
     /// One of the blending parameters is not supported by the backend.
     BlendingParameterNotSupported,
 
-    /// Restarting indices (multiple objects per draw call) is not supported by the backend.
-    FixedIndexRestartingNotSupported,
+    /// Restarting primitives at a chosen index (`PrimitiveRestart::Index`) isn't supported by
+    /// the backend: OpenGL ES only restarts them at the largest index value.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+    PrimitiveRestartIndexNotSupported,
 
     /// Changing the clip volume definition (origin and depth mode) is not supported by the backend.
-    #[cfg(feature = "gl46")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "gl46")))]
+    #[cfg(any(safegl_gl45, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl45, safegl_webgl))))]
     ClipControlNotSupported,
 
     /// Tried to enable a clip plane that does not exist.
+    #[cfg(any(safegl_desktop, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_webgl))))]
     ClipPlaneIndexOutOfBounds,
 
+    /// Tried to sample more textures than the backend has texture units.
+    InsufficientTextureUnits,
+
     /// Tried to use too many image units simultaneously
-    #[cfg(feature = "gl46")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "gl46")))]
+    #[cfg(any(safegl_gl42, safegl_gles31))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl42, safegl_gles31))))]
     InsufficientImageUnits,
 
     /// A polygon mode other than `Fill` was requested, but the backend doesn't support it.
+    #[cfg(any(safegl_desktop, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_webgl))))]
     PolygonModeNotSupported,
 
     /// Disabling multisampling isn't supported by the backend.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
     MultisamplingNotSupported,
 
     /// Offsetting the depth of points or lines isn't supported by the backend.
+    #[cfg(any(safegl_desktop, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_webgl))))]
     PolygonOffsetNotSupported,
 
     /// Conditional rendering isn't supported by the backend.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
     ConditionalRenderingNotSupported,
 
-    /// Per-sample shading (`DrawParameters::sample_shading`) isn't supported by the backend.
+    /// Inverted conditional rendering (`ConditionalRendering::inverted`) isn't supported by the
+    /// backend: it needs OpenGL 4.5 or `GL_ARB_conditional_render_inverted`.
+    #[cfg(safegl_gl45)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_gl45)))]
+    ConditionalRenderingInvertedNotSupported,
+
+    /// Turning the alpha to one after alpha to coverage (`MultisampleState::alpha_to_one`) isn't
+    /// supported by the backend: only desktop OpenGL has it.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+    AlphaToOneNotSupported,
+
+    /// The border color of the sampler of a texture uniform isn't of the kind of the texture:
+    /// floats for float, normalized and depth textures, integers of the same signedness for
+    /// integer textures. See `uniforms::BorderColor`.
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
+    BorderColorMismatch {
+        /// Name of the uniform.
+        name: String,
+    },
+
+    /// The sampler of a texture uniform has a wrap function, a border color or an anisotropy
+    /// that the backend doesn't have.
+    SamplerNotSupported(uniforms::SamplerNotSupportedError),
+
+    /// A rectangle texture is sampled with a sampler that repeats or mirrors it, or that
+    /// filters it with mipmaps, which rectangle textures don't have: they can only be clamped
+    /// (`SamplerWrapFunction::Clamp` or `BorderClamp`) and filtered with `Nearest` or `Linear`.
+    /// `sampled()` on rectangle textures starts from such a sampler.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+    RectangleTextureSampler {
+        /// Name of the uniform.
+        name: String,
+    },
+
+    /// Viewport arrays (`DrawParameters::viewports`) aren't supported by the backend.
+    #[cfg(any(safegl_gl41, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl41, safegl_gles32))))]
+    ViewportArrayNotSupported,
+
+    /// `DrawParameters::viewports` was given together with `viewport`, `scissor` or a
+    /// `Depth::range` other than `(0.0, 1.0)`.
+    #[cfg(any(safegl_gl41, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl41, safegl_gles32))))]
+    ViewportArrayConflict,
+
+    /// `DrawParameters::viewports` has more entries than `Limits::max_viewports`.
+    #[cfg(any(safegl_gl41, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl41, safegl_gles32))))]
+    ViewportIndexOutOfBounds,
+
+    /// A viewport of `DrawParameters::viewports` has a negative size or a position that isn't
+    /// finite.
+    #[cfg(any(safegl_gl41, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl41, safegl_gles32))))]
+    InvalidViewport,
+
+    /// `DrawParameters::point_coord_origin` is `LowerLeft` while drawing into an OpenGL ES
+    /// context, where it is always `UpperLeft`.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+    PointCoordOriginNotSupported,
+
+    /// Logic operations (`DrawParameters::logic_op`) aren't supported by the backend: only
+    /// desktop OpenGL has them.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+    LogicOpNotSupported,
+
+    /// `DrawParameters::logic_op` was given together with blending, which OpenGL would ignore.
+    #[cfg(safegl_desktop)]
+    #[cfg_attr(docsrs, doc(cfg(safegl_desktop)))]
+    LogicOpWithBlending,
+
+    /// Blending with the second color output of the fragment shader (the `*SourceOne*`
+    /// factors of `LinearBlendingFactor`) isn't supported by the backend.
+    DualSourceBlendingNotSupported,
+
+    /// The draw blends with the second color output of the fragment shader into more color
+    /// buffers than `Limits::max_dual_source_draw_buffers`.
+    DualSourceBlendingTooManyDrawBuffers,
+
+    /// Per-sample shading (`MultisampleState::sample_shading`) isn't supported by the backend.
+    #[cfg(any(safegl_desktop, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles32))))]
     SampleShadingNotSupported,
 
-    /// Masking samples (`DrawParameters::sample_mask`) isn't supported by the backend.
+    /// Masking samples (`MultisampleState::sample_mask`) isn't supported by the backend.
+    #[cfg(any(safegl_desktop, safegl_gles31))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles31))))]
     SampleMaskNotSupported,
 
     /// Giving outputs their own blending or color mask (`DrawParameters::outputs`) isn't
@@ -1341,14 +1852,167 @@ pub enum DrawError {
 
     /// Clamping the depth offset (`DrawParameters::polygon_offset_clamp`) isn't supported by the
     /// backend.
-    #[cfg(feature = "gl46")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "gl46")))]
+    #[cfg(any(safegl_gl46, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl46, safegl_webgl))))]
     PolygonOffsetClampNotSupported,
 
     /// A uniform block, shader storage block or atomic counter buffer needs a binding point
     /// beyond the ones the backend has.
     BufferBindingOutOfRange {
         /// Name of the block.
+        name: String,
+    },
+
+    /// Two shader storage blocks, or two image uniforms, have the same `layout(binding = N)` in
+    /// the shader, which can't be changed on OpenGL ES, and were given a buffer or an image each.
+    SharedBindingPoint {
+        /// Name of the second block or image uniform.
+        name: String,
+    },
+
+    /// Compute shaders need OpenGL 4.3, OpenGL ES 3.1 or `GL_ARB_compute_shader`.
+    ComputeShadersNotSupported,
+
+    /// A compute shader was executed with more work groups than the backend supports.
+    WorkGroupCountTooLarge {
+        /// The number of work groups requested in each dimension.
+        requested: (u32, u32, u32),
+        /// The maximum number of work groups in each dimension.
+        maximum: (u32, u32, u32),
+    },
+
+    /// The transform feedback object was built for another program than the one drawn with: it
+    /// would capture the outputs of that program with the layout of the other.
+    TransformFeedbackProgramMismatch,
+
+    /// Before OpenGL ES 3.2, without `GL_EXT_geometry_shader` or `GL_OES_geometry_shader`,
+    /// transform feedback only captures draws without indices of points, lines or triangles
+    /// lists: indexed draws, strips, fans and loops aren't.
+    TransformFeedbackDrawNotSupported,
+
+    /// An active uniform of the program has never been given a value. Give it one, or pass
+    /// `uniforms::Keep` to keep the initializer of the shader.
+    UniformMissing {
+        /// Name of the uniform.
+        name: String,
+    },
+
+    /// A sampler, an image, a uniform block, a shader storage block or an atomic counter buffer
+    /// of the program wasn't given a value. They must be given one for every draw command, since
+    /// their bindings are shared between programs.
+    UniformBindingMissing {
+        /// Name of the uniform or block.
+        name: String,
+    },
+
+    /// A value was given to a member of a uniform block or shader storage block by name. The
+    /// members of blocks are in buffers, which are bound to the whole block.
+    UniformBlockMember {
+        /// Name of the member.
+        name: String,
+    },
+
+    /// A texture is bound to a shadow sampler (`sampler2DShadow`, ...) without a depth comparison
+    /// in its sampler, or to another sampler with one. Sampling it would return undefined values.
+    /// Set the comparison with `depth_texture_comparison` on the sampler of shadow maps.
+    DepthComparisonMismatch {
+        /// Name of the uniform.
+        name: String,
+    },
+
+    /// An object given to the draw command belongs to another context than the surface drawn
+    /// upon. OpenGL objects can only be used with the context that created them.
+    ContextMismatch {
+        /// What the object is, like `program` or `uniform `tex``.
+        object: String,
+    },
+
+    /// A buffer slice bound to a uniform block, shader storage block or atomic counter buffer
+    /// doesn't start at an offset that the backend accepts: a multiple of
+    /// `GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT`, `GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT` or 4.
+    BufferOffsetNotAligned {
+        /// Name of the block.
+        name: String,
+        /// Offset of the slice in bytes.
+        offset: usize,
+        /// The alignment required by the backend.
+        alignment: usize,
+    },
+
+    /// The stencil test of the two faces has different reference values, test masks or write
+    /// masks, which WebGL refuses. They are compared on the 8 bits of WebGL's stencil buffers,
+    /// and the test masks of the tests that always pass or fail don't matter.
+    StencilFacesMismatch,
+
+    /// The color function of the blending has a constant color factor (`ConstantColor`,
+    /// `OneMinusConstantColor`) and a constant alpha factor (`ConstantAlpha`,
+    /// `OneMinusConstantAlpha`), which WebGL refuses.
+    BlendConstantsMismatch,
+
+    /// A texture that the draw samples has a level attached to the framebuffer drawn to, in the
+    /// levels that the sampling reads (`set_mipmap_range`): the draw would read what it writes.
+    /// WebGL refuses it, and OpenGL leaves the result undefined, except with texture barriers
+    /// (OpenGL 4.5, `GL_ARB_texture_barrier` or `GL_NV_texture_barrier`), which make it defined
+    /// when each texel is read before it is written: there, the draw is allowed (see
+    /// `texture::texture_barrier`).
+    FeedbackLoop,
+
+    /// `DrawParameters::primitive_restart` is `Disabled`, but the index buffer may hold the
+    /// largest value of its index type, at which WebGL always restarts primitives. See
+    /// `DrawParameters::primitive_restart`.
+    PrimitiveRestartAlwaysOn,
+
+    /// The context was lost while the draw was creating an object that it needs. Draws on a
+    /// context known to be lost do nothing instead.
+    ContextLost,
+
+    /// The draw blends into a color attachment of 32-bit floats, which OpenGL ES and WebGL only
+    /// do with `GL_EXT_float_blend` (`EXT_float_blend` on WebGL).
+    FloatBlendNotSupported,
+
+    /// The number of views that the vertex shader declares (`layout(num_views = N) in;`) isn't
+    /// the number of views of the multiview framebuffer (`GL_OVR_multiview2`): a multiview
+    /// framebuffer is drawn by programs that declare its views, and the other framebuffers by
+    /// programs that declare none.
+    ViewsMismatch {
+        /// The views of the multiview framebuffer, `None` for the other framebuffers.
+        framebuffer: Option<u32>,
+        /// The views that the program declares.
+        program: Option<u32>,
+    },
+
+    /// A draw to several views of a multiview framebuffer can't capture transform feedback nor
+    /// be timed by a `TimeElapsedQuery` (`GL_OVR_multiview2`).
+    MultiviewRestricted,
+
+    /// The draw blends with an advanced equation (`BlendingFunction::Advanced`), which needs
+    /// `GL_KHR_blend_equation_advanced` or OpenGL ES 3.2, and which WebGL doesn't have.
+    AdvancedBlendingNotSupported,
+
+    /// The color or the alpha function of a `Blend` is an advanced equation, and the other one
+    /// differs: advanced equations blend the colors and the alpha together (`Blend::advanced`).
+    AdvancedBlendingMismatch,
+
+    /// The draw blends with an advanced equation into a framebuffer of more than one color
+    /// attachment: advanced equations write a single color output.
+    AdvancedBlendingTooManyOutputs,
+
+    /// The draw blends with an advanced equation that the fragment shader doesn't declare with
+    /// `layout(blend_support_*) out;` or `layout(blend_support_all_equations) out;`.
+    AdvancedBlendingNotDeclared {
+        /// The equation.
+        equation: crate::draw_parameters::AdvancedBlending,
+    },
+
+    /// The fragment shader declares pixel local storage (`GL_EXT_shader_pixel_local_storage`),
+    /// and draws only through a `framebuffer::PixelLocalStorage`.
+    PixelLocalStorageNotEnabled,
+
+    /// The sampler of an external texture (`texture::ExternalTexture`) uses mipmaps, or wraps
+    /// the coordinates otherwise than by clamping them to the edges, which needs
+    /// `GL_EXT_EGL_image_external_wrap_modes`.
+    ExternalTextureSampler {
+        /// Name of the uniform.
         name: String,
     },
 }
@@ -1358,6 +2022,7 @@ impl Error for DrawError {
         use self::DrawError::*;
         match *self {
             UniformBlockLayoutMismatch { ref err, .. } => Some(err),
+            SamplerNotSupported(ref err) => Some(err),
             _ => None,
         }
     }
@@ -1373,12 +2038,50 @@ impl fmt::Display for DrawError {
                 "A stencil test or operation has been requested but no stencil buffer is available",
             AttributeTypeMismatch =>
                 "The type of a vertex attribute in the vertices source doesn't match what the program requires",
+            #[cfg(any(safegl_desktop, safegl_gles31))]
+            IndirectDrawsNotSupported => "Indirect draws are not supported by the backend",
+            #[cfg(any(safegl_desktop, safegl_gles31))]
+            MultidrawNotSupported =>
+                "Drawing several commands with one call is not supported by the backend",
+            #[cfg(any(safegl_desktop, safegl_gles31))]
+            IndirectDrawWithTransformFeedback =>
+                "OpenGL ES doesn't draw indirectly while transform feedback records",
+            DrawRangesNotSupported => "Drawing ranges with one call is not supported by the backend",
+            DrawRangeOutOfBounds => "A drawn range is outside the vertices or the indices",
+            InstancedDrawRangesNotSupported => "Drawn ranges can't have several instances",
+            TransformFeedbackBuffersMissing =>
+                "The transform feedback object lacks buffers of its program",
+            TransformFeedbackPrimitivesMismatch =>
+                "The transform feedback object captures another type of primitives",
+            CapturedVerticesLost => "The captured vertices were lost with a previous context",
+            CapturedVerticesOutOfBounds =>
+                "The vertex sources have fewer vertices than the capture can hold",
+            #[cfg(safegl_desktop)]
+            CapturedVerticesDrawNotSupported =>
+                "Drawing these captured vertices is not supported by the backend",
+            AttributeProvidedTwice =>
+                "An attribute has a constant value and is provided by another vertex source too",
+            IncompleteProgram =>
+                "A separable program drawn alone lacks a vertex or a fragment shader",
+            AttributeComponentsMismatch =>
+                "Attributes that share a location aren't given together by a vertex source",
             AttributeMissing =>
                 "One of the attributes required by the program is missing from the vertex format",
             ViewportTooLarge =>
                 "The viewport's dimensions are not supported by the backend",
             InvalidDepthRange =>
-                "The depth range is outside of the `(0, 1)` range",
+                "The depth range is outside of the `(0, 1)` range, or reversed on WebGL",
+            LineWidthNotSupported =>
+                "The line width isn't positive, or is above 1 pixel on desktop OpenGL",
+            #[cfg(any(safegl_gl42, safegl_webgl))]
+            BaseInstanceNotSupported =>
+                "The backend doesn't support drawing from a base instance",
+            #[cfg(safegl_gl42)]
+            BaseInstanceNotApplicable =>
+                "A base instance is given to a draw of commands or of captured vertices",
+            #[cfg(safegl_gl46)]
+            DrawCountNotSupported =>
+                "The backend doesn't support reading the number of draw commands from a buffer",
             UniformTypeMismatch { .. } =>
                 "The type of a uniform doesn't match what the program requires",
             UniformBufferToValue { .. } =>
@@ -1387,71 +2090,171 @@ impl fmt::Display for DrawError {
                 "Tried to bind a single uniform value to a uniform block",
             UniformBlockLayoutMismatch { .. } =>
                 "The layout of the content of the uniform buffer does not match the layout of the block",
+            #[cfg(safegl_desktop)]
             SubroutineUniformToValue { .. } =>
                 "Tried to bind a subroutine uniform like a regular uniform value",
+            #[cfg(safegl_desktop)]
             SubroutineUniformMissing { .. } =>
                 "Not all subroutine uniforms of a shader stage were set",
+            #[cfg(safegl_desktop)]
             SubroutineNotFound { .. } =>
                 "A non-existent subroutine was referenced",
+            #[cfg(any(safegl_desktop, safegl_gles32))]
             UnsupportedVerticesPerPatch =>
                 "The number of vertices per patch that has been requested is not supported",
+            #[cfg(any(safegl_desktop, safegl_gles32))]
             TessellationNotSupported =>
                 "Trying to use tessellation, but this is not supported by the underlying hardware",
+            #[cfg(any(safegl_desktop, safegl_gles32))]
             TessellationWithoutPatches =>
                 "Using a program which contains tessellation shaders, but without submitting patches",
+            FragmentOutputMissing { .. } =>
+                "The program has no active fragment output with the name of an attachment",
+            #[cfg(any(safegl_desktop, safegl_gles32))]
+            PatchesWithoutTessellation =>
+                "Drawing patches with a program that has no tessellation evaluation shader",
+            #[cfg(any(safegl_desktop, safegl_gles32))]
             GeometryShaderInputMismatch =>
                 "The geometry shader of the program takes another kind of primitives than the ones drawn",
-            SamplersNotSupported => "
-                Trying to use a sampler, but they are not supported by the backend",
             InstancesCountMismatch =>
                 "When you use instancing, all vertices sources must have the same size",
             VerticesSourcesLengthMismatch =>
                 "If you don't use indices, then all vertices sources must have the same size",
-            TransformFeedbackNotSupported =>
-                "Requested not to draw primitives, but this is not supported by the backend",
             WrongQueryOperation =>
                 "Wrong query operation",
+            #[cfg(safegl_desktop)]
             SmoothingNotSupported =>
                 "Trying to use smoothing, but this is not supported by the backend",
+            #[cfg(any(safegl_desktop, safegl_webgl))]
             ProvokingVertexNotSupported =>
                 "Trying to set the provoking vertex, but this is not supported by the backend",
-            RasterizerDiscardNotSupported =>
-                "Discarding rasterizer output is not supported by the backend",
+            #[cfg(any(safegl_desktop, safegl_webgl))]
             DepthClampNotSupported =>
                 "The depth clamp mode is not supported by the backend",
             BlendingParameterNotSupported =>
                 "One the blending parameters is not supported by the backend",
-            FixedIndexRestartingNotSupported =>
-                "Restarting indices (multiple objects per draw call) is not supported by the backend",
-            #[cfg(feature = "gl46")]
+            #[cfg(safegl_desktop)]
+            PrimitiveRestartIndexNotSupported =>
+                "Restarting primitives at a chosen index is not supported by the backend",
+            #[cfg(any(safegl_gl45, safegl_webgl))]
             ClipControlNotSupported =>
                 "Changing the clip volume definition (origin and depth mode) is not supported by the backend",
+            #[cfg(any(safegl_desktop, safegl_webgl))]
             ClipPlaneIndexOutOfBounds =>
                 "Tried to enable a clip plane that does not exist.",
-            #[cfg(feature = "gl46")]
+            InsufficientTextureUnits =>
+                "Tried to sample more textures than the implementation has texture units",
+            #[cfg(any(safegl_gl42, safegl_gles31))]
             InsufficientImageUnits =>
                 "Tried to use more image uniforms that the implementation has support for",
+            #[cfg(any(safegl_desktop, safegl_webgl))]
             PolygonModeNotSupported =>
                 "A polygon mode other than `Fill` is not supported by the backend",
+            #[cfg(safegl_desktop)]
             MultisamplingNotSupported =>
                 "Disabling multisampling is not supported by the backend",
+            #[cfg(any(safegl_desktop, safegl_webgl))]
             PolygonOffsetNotSupported =>
                 "Offsetting the depth of points or lines is not supported by the backend",
+            #[cfg(safegl_desktop)]
             ConditionalRenderingNotSupported =>
                 "Conditional rendering is not supported by the backend",
+            #[cfg(safegl_gl45)]
+            ConditionalRenderingInvertedNotSupported =>
+                "Inverted conditional rendering is not supported by the backend",
+            #[cfg(safegl_desktop)]
+            AlphaToOneNotSupported => "Turning the alpha to one is not supported by the backend",
+            DualSourceBlendingNotSupported =>
+                "Dual-source blending is not supported by the backend",
+            DualSourceBlendingTooManyDrawBuffers =>
+                "Dual-source blending is used with too many draw buffers",
+            #[cfg(any(safegl_desktop, safegl_gles32))]
+            BorderColorMismatch { .. } =>
+                "The border color of a sampler isn't of the kind of its texture",
+            SamplerNotSupported(_) =>
+                "The sampler of a texture uses a function that the backend doesn't have",
+            #[cfg(safegl_desktop)]
+            RectangleTextureSampler { .. } =>
+                "A rectangle texture is sampled with a wrap function or a filter it doesn't have",
+            #[cfg(any(safegl_gl41, safegl_gles32))]
+            ViewportArrayNotSupported => "Viewport arrays are not supported by the backend",
+            #[cfg(any(safegl_gl41, safegl_gles32))]
+            ViewportArrayConflict =>
+                "Viewport arrays can't be used with a viewport, a scissor box or a depth range",
+            #[cfg(any(safegl_gl41, safegl_gles32))]
+            ViewportIndexOutOfBounds => "There are more viewports than the backend supports",
+            #[cfg(any(safegl_gl41, safegl_gles32))]
+            InvalidViewport => "A viewport has a negative size or a position that isn't finite",
+            #[cfg(safegl_desktop)]
+            PointCoordOriginNotSupported =>
+                "The lower left origin of point coordinates is not supported by the backend",
+            #[cfg(safegl_desktop)]
+            LogicOpNotSupported => "Logic operations are not supported by the backend",
+            #[cfg(safegl_desktop)]
+            LogicOpWithBlending => "A logic operation can't be used together with blending",
+            #[cfg(any(safegl_desktop, safegl_gles32))]
             SampleShadingNotSupported =>
                 "Per-sample shading is not supported by the backend",
+            #[cfg(any(safegl_desktop, safegl_gles31))]
             SampleMaskNotSupported =>
                 "Masking samples is not supported by the backend",
             PerOutputStateNotSupported =>
                 "Giving outputs their own blending or color mask is not supported by the backend",
             OutputStateIndexOutOfBounds =>
                 "There are more output states than draw buffers",
-            #[cfg(feature = "gl46")]
+            #[cfg(any(safegl_gl46, safegl_webgl))]
             PolygonOffsetClampNotSupported =>
                 "Clamping the depth offset is not supported by the backend",
             BufferBindingOutOfRange { .. } =>
                 "A block needs more buffer binding points than the backend has",
+            SharedBindingPoint { .. } =>
+                "Two shader storage blocks or image uniforms have the same binding point in the shader and were given a buffer or an image each",
+            ComputeShadersNotSupported =>
+                "Compute shaders are not supported by the backend",
+            WorkGroupCountTooLarge { .. } =>
+                "A compute shader was executed with more work groups than the backend supports",
+            TransformFeedbackProgramMismatch =>
+                "The transform feedback object was built for another program",
+            TransformFeedbackDrawNotSupported =>
+                "Transform feedback only captures draws of lists without indices on this context",
+            UniformMissing { .. } =>
+                "An active uniform of the program has never been given a value",
+            UniformBindingMissing { .. } =>
+                "A sampler, image or block of the program wasn't given a value",
+            UniformBlockMember { .. } =>
+                "A value was given to a member of a block by name",
+            DepthComparisonMismatch { .. } =>
+                "A shadow sampler without a depth comparison, or another sampler with one",
+            ContextMismatch { .. } =>
+                "An object belongs to another context than the one drawn upon",
+            BufferOffsetNotAligned { .. } =>
+                "A buffer slice bound to a block doesn't start at an offset the backend accepts",
+            StencilFacesMismatch =>
+                "WebGL needs the same stencil reference value and masks for both faces",
+            BlendConstantsMismatch =>
+                "WebGL can't blend with a constant color factor and a constant alpha factor",
+            FeedbackLoop =>
+                "A texture that the draw samples is attached to the framebuffer drawn to",
+            PrimitiveRestartAlwaysOn =>
+                "WebGL restarts primitives at the largest index value, which the indices may hold",
+            ContextLost => "The context was lost during the draw",
+            FloatBlendNotSupported => "The backend can't blend into 32-bit float attachments",
+            ViewsMismatch { .. } =>
+                "The program doesn't declare the number of views of the framebuffer",
+            MultiviewRestricted =>
+                "Draws to several views can't capture transform feedback nor be timed",
+            AdvancedBlendingNotSupported =>
+                "The backend doesn't support advanced blend equations",
+            AdvancedBlendingMismatch =>
+                "An advanced blend equation blends the colors and the alpha together",
+            AdvancedBlendingTooManyOutputs =>
+                "Advanced blend equations write to a framebuffer of a single color attachment",
+            AdvancedBlendingNotDeclared { .. } =>
+                "The fragment shader doesn't declare the advanced blend equation of the draw",
+            PixelLocalStorageNotEnabled =>
+                "A program with pixel local storage draws only where the storage is enabled",
+            ExternalTextureSampler { .. } =>
+                "External textures are sampled without mipmaps, clamped to the edges",
         };
         match self {
             UniformTypeMismatch {
@@ -1459,8 +2262,33 @@ impl fmt::Display for DrawError {
                 ref expected,
             } => write!(fmt, "{}: `{}` is a {:?}", desc, name, expected),
             UniformBufferToValue { name } => write!(fmt, "{}: {}", desc, name,),
+            ViewsMismatch {
+                framebuffer,
+                program,
+            } => write!(fmt, "{}: {:?} views, the program declares {:?}", desc, framebuffer, program),
             UniformValueToBlock { name } => write!(fmt, "{}: {}", desc, name,),
             BufferBindingOutOfRange { name } => write!(fmt, "{}: {}", desc, name,),
+            SharedBindingPoint { name } => write!(fmt, "{}: `{}`", desc, name),
+            ContextMismatch { object } => write!(fmt, "{}: {}", desc, object),
+            DepthComparisonMismatch { name } => write!(fmt, "{}: {}", desc, name),
+            UniformMissing { name } => write!(fmt, "{}: `{}`", desc, name),
+            FragmentOutputMissing { name } => write!(fmt, "{}: `{}`", desc, name),
+            UniformBindingMissing { name } => write!(fmt, "{}: `{}`", desc, name),
+            UniformBlockMember { name } => write!(fmt, "{}: `{}`", desc, name),
+            WorkGroupCountTooLarge { requested, maximum } => write!(
+                fmt,
+                "{}: {:?} requested, {:?} at most",
+                desc, requested, maximum
+            ),
+            BufferOffsetNotAligned {
+                name,
+                offset,
+                alignment,
+            } => write!(
+                fmt,
+                "{}: `{}` starts at {} bytes, not a multiple of {}",
+                desc, name, offset, alignment
+            ),
             UniformBlockLayoutMismatch { name, err } => {
                 write!(fmt, "{}: {}, caused by {}", desc, name, err,)
             }
@@ -1471,6 +2299,7 @@ impl fmt::Display for DrawError {
 
 /// Error that can happen when swapping buffers.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SwapBuffersError {
     /// The OpenGL context has been lost and needs to be recreated. The `Display` and all the
     /// objects associated to it (textures, buffers, programs, etc.) need to be recreated from
@@ -1488,6 +2317,9 @@ pub enum SwapBuffersError {
     /// This error can be returned when `set_finish()` is called multiple times, or `finish()` is
     /// called after `set_finish()`.
     AlreadySwapped,
+    /// The display lost its surface while the frame was drawn (`Display::remove_surface`): the
+    /// frame isn't shown.
+    SurfaceLost,
 }
 
 impl Error for SwapBuffersError {}
@@ -1498,6 +2330,7 @@ impl fmt::Display for SwapBuffersError {
         let desc = match *self {
             ContextLost => "the OpenGL context has been lost and needs to be recreated",
             AlreadySwapped => "the buffers have already been swapped",
+            SurfaceLost => "the display lost its surface, and the frame isn't shown",
         };
         fmt.write_str(desc)
     }
@@ -1526,6 +2359,8 @@ impl Frame {
     ///
     /// This is only a hint: it does nothing without OpenGL 4.3, OpenGL ES 3.0 or
     /// `GL_ARB_invalidate_subdata`.
+    #[cfg(any(safegl_gl43, safegl_gles30, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles30, safegl_webgl))))]
     pub fn invalidate(&self, which: framebuffer::InvalidateAttachments) {
         let mut ctxt = self.context.make_current();
         unsafe {
@@ -1533,7 +2368,23 @@ impl Frame {
         }
     }
 
+    /// Returns the position of each sample inside the pixels, from `[0.0, 0.0]` (the lower left
+    /// corner) to `[1.0, 1.0]`, as the GPU places them (`glGetMultisamplefv(GL_SAMPLE_POSITION)`).
+    /// The list is empty if the framebuffer isn't multisampled.
+    ///
+    /// Needs OpenGL ES 3.1 on OpenGL ES.
+    #[cfg(any(safegl_desktop, safegl_gles31))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles31))))]
+    pub fn sample_positions(
+        &self,
+    ) -> Result<Vec<[f32; 2]>, framebuffer::SamplePositionsNotSupportedError> {
+        let mut ctxt = self.context.make_current();
+        fbo::sample_positions(&mut ctxt, self.get_attachments())
+    }
+
     /// Like `invalidate`, but only inside `rect` (`glInvalidateSubFramebuffer`).
+    #[cfg(any(safegl_gl43, safegl_gles30, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles30, safegl_webgl))))]
     pub fn invalidate_rect(&self, which: framebuffer::InvalidateAttachments, rect: &Rect) {
         let mut ctxt = self.context.make_current();
         unsafe {
@@ -1547,13 +2398,21 @@ impl Frame {
     }
 
     /// Builds a new `Frame`. Use the `draw` function on `Display` instead of this function.
+    ///
+    /// Returns `FrameError::AlreadyDrawing` if another `Frame` of the context hasn't been
+    /// finished: they would all draw to the same back buffer, and the second one would swap a
+    /// back buffer whose content is undefined.
     #[inline]
-    pub fn new(context: Rc<Context>, dimensions: (u32, u32)) -> Frame {
-        Frame {
+    pub fn new(context: Rc<Context>, dimensions: (u32, u32)) -> Result<Frame, FrameError> {
+        if !context.begin_frame() {
+            return Err(FrameError::AlreadyDrawing);
+        }
+
+        Ok(Frame {
             context,
             dimensions,
             destroyed: false,
-        }
+        })
     }
 
     /// Stop drawing, swap the buffers, and consume the Frame.
@@ -1575,9 +2434,34 @@ impl Frame {
         }
 
         self.destroyed = true;
+        self.context.end_frame();
         self.context.swap_buffers()
     }
 }
+
+/// Error that can happen when starting a `Frame`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FrameError {
+    /// Another `Frame` of the context hasn't been finished yet.
+    AlreadyDrawing,
+    /// The display has no surface to draw on: its window was destroyed, and the surface removed
+    /// (`Display::remove_surface`), as Android does when the application is paused.
+    SurfaceLost,
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            FrameError::AlreadyDrawing => {
+                fmt.write_str("Another `Frame` of the context hasn't been finished yet")
+            }
+            FrameError::SurfaceLost => fmt.write_str("The display has no surface to draw on"),
+        }
+    }
+}
+
+impl Error for FrameError {}
 
 impl Surface for Frame {
     #[inline]
@@ -1604,11 +2488,11 @@ impl Surface for Frame {
         self.context.capabilities().stencil_bits
     }
 
-    fn draw<'a, 'b, V, I, U>(
+    fn draw<'a, 'b, 'p, V, I, U>(
         &mut self,
         vertex_buffer: V,
         index_buffer: I,
-        program: &Program,
+        program: impl Into<crate::program::DrawProgram<'p>>,
         uniforms: &U,
         draw_parameters: &DrawParameters<'_>,
     ) -> Result<(), DrawError>
@@ -1641,7 +2525,7 @@ impl Surface for Frame {
             fbo::FramebufferTarget::Raw(None),
             vertex_buffer,
             index_buffer.into(),
-            program,
+            program.into(),
             uniforms,
             draw_parameters,
             self.dimensions,
@@ -1655,21 +2539,24 @@ impl Surface for Frame {
         target: &S,
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
-    ) where
+    ) -> Result<(), BlitError>
+    where
         S: Surface,
     {
-        target.blit_from_frame(source_rect, target_rect, filter)
+        target.blit_from_frame(&self.context, source_rect, target_rect, filter)
     }
 
     fn blit_buffers_from_frame(
         &self,
+        source: &Context,
         source_rect: &Rect,
         target_rect: &BlitTarget,
         filter: MagnifySamplerFilter,
         mask: BlitMask,
-    ) {
+    ) -> Result<(), BlitError> {
         ops::blit(
             &self.context,
+            source,
             fbo::FramebufferTarget::Raw(None),
             self.get_attachments(),
             mask.to_glenum(),
@@ -1686,9 +2573,10 @@ impl Surface for Frame {
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
         mask: BlitMask,
-    ) {
+    ) -> Result<(), BlitError> {
         ops::blit(
             &self.context,
+            source.get_fbo_context(),
             source.get_attachments(),
             self.get_attachments(),
             mask.to_glenum(),
@@ -1705,9 +2593,10 @@ impl Surface for Frame {
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
         mask: BlitMask,
-    ) {
+    ) -> Result<(), BlitError> {
         ops::blit(
             &self.context,
+            source.get_fbo_context(),
             source.get_attachments(),
             self.get_attachments(),
             mask.to_glenum(),
@@ -1724,9 +2613,50 @@ impl Surface for Frame {
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
         mask: BlitMask,
-    ) {
+    ) -> Result<(), BlitError> {
         ops::blit(
             &self.context,
+            source.get_fbo_context(),
+            source.get_attachments(),
+            self.get_attachments(),
+            mask.to_glenum(),
+            source_rect,
+            target_rect,
+            filter.to_glenum(),
+        )
+    }
+
+    fn blit_buffers_from_default_framebuffer(
+        &self,
+        source: &framebuffer::DefaultFramebuffer,
+        source_rect: &Rect,
+        target_rect: &BlitTarget,
+        filter: uniforms::MagnifySamplerFilter,
+        mask: BlitMask,
+    ) -> Result<(), BlitError> {
+        ops::blit(
+            &self.context,
+            source.get_fbo_context(),
+            source.get_attachments(),
+            self.get_attachments(),
+            mask.to_glenum(),
+            source_rect,
+            target_rect,
+            filter.to_glenum(),
+        )
+    }
+
+    fn blit_buffers_from_layered_framebuffer(
+        &self,
+        source: &framebuffer::LayeredFrameBuffer<'_>,
+        source_rect: &Rect,
+        target_rect: &BlitTarget,
+        filter: uniforms::MagnifySamplerFilter,
+        mask: BlitMask,
+    ) -> Result<(), BlitError> {
+        ops::blit(
+            &self.context,
+            source.get_fbo_context(),
             source.get_attachments(),
             self.get_attachments(),
             mask.to_glenum(),
@@ -1739,6 +2669,11 @@ impl Surface for Frame {
 
 impl FboAttachments for Frame {
     #[inline]
+    fn get_fbo_context(&self) -> &Context {
+        &self.context
+    }
+
+    #[inline]
     fn get_attachments(&self) -> fbo::FramebufferTarget<'_> {
         fbo::FramebufferTarget::Raw(None)
     }
@@ -1747,6 +2682,10 @@ impl FboAttachments for Frame {
 impl Drop for Frame {
     #[inline]
     fn drop(&mut self) {
+        if !self.destroyed {
+            self.context.end_frame();
+        }
+
         if !thread::panicking() {
             assert!(
                 self.destroyed,
@@ -1757,13 +2696,14 @@ impl Drop for Frame {
     }
 }
 
-/// Returned during Context creation if the OpenGL implementation is too old.
+/// Returned during Context creation if the OpenGL implementation is too old, or isn't a core
+/// profile context of desktop OpenGL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncompatibleOpenGl(pub String);
 
 impl fmt::Display for IncompatibleOpenGl {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt.write_str("The OpenGL implementation is too old to work with SafeGL")
+        write!(fmt, "The OpenGL implementation can't be used by SafeGL: {}", self.0)
     }
 }
 
@@ -1774,16 +2714,28 @@ impl Error for IncompatibleOpenGl {}
 fn get_gl_error(ctxt: &mut context::CommandContext<'_>) -> Option<&'static str> {
     use glow::HasContext;
 
-    match unsafe { ctxt.glow.get_error() } {
-        glow::NO_ERROR => None,
-        glow::INVALID_ENUM => Some("GL_INVALID_ENUM"),
-        glow::INVALID_VALUE => Some("GL_INVALID_VALUE"),
-        glow::INVALID_OPERATION => Some("GL_INVALID_OPERATION"),
-        glow::INVALID_FRAMEBUFFER_OPERATION => Some("GL_INVALID_FRAMEBUFFER_OPERATION"),
-        glow::OUT_OF_MEMORY => Some("GL_OUT_OF_MEMORY"),
-        glow::STACK_UNDERFLOW => Some("GL_STACK_UNDERFLOW"),
-        glow::STACK_OVERFLOW => Some("GL_STACK_OVERFLOW"),
-        glow::CONTEXT_LOST => Some("GL_CONTEXT_LOST"),
-        _ => Some("Unknown glGetError return value"),
+    // the error that the debug output of WebGL read after an operation comes first
+    let polled = std::mem::replace(&mut ctxt.state.polled_error, glow::NO_ERROR);
+    match polled {
+        glow::NO_ERROR => match unsafe { ctxt.glow.get_error() } {
+            glow::NO_ERROR => None,
+            error => Some(gl_error_name(error)),
+        },
+        error => Some(gl_error_name(error)),
+    }
+}
+
+/// The name of a value of `glGetError`.
+fn gl_error_name(error: gl::types::GLenum) -> &'static str {
+    match error {
+        glow::INVALID_ENUM => "GL_INVALID_ENUM",
+        glow::INVALID_VALUE => "GL_INVALID_VALUE",
+        glow::INVALID_OPERATION => "GL_INVALID_OPERATION",
+        glow::INVALID_FRAMEBUFFER_OPERATION => "GL_INVALID_FRAMEBUFFER_OPERATION",
+        glow::OUT_OF_MEMORY => "GL_OUT_OF_MEMORY",
+        glow::STACK_UNDERFLOW => "GL_STACK_UNDERFLOW",
+        glow::STACK_OVERFLOW => "GL_STACK_OVERFLOW",
+        glow::CONTEXT_LOST => "GL_CONTEXT_LOST",
+        _ => "Unknown glGetError return value",
     }
 }

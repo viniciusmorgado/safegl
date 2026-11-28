@@ -13,7 +13,10 @@ use safegl::{BlitTarget, DrawError, Surface, Texture2d, VertexBuffer};
 
 mod support;
 
-type Display = safegl::Display<safegl::glutin::surface::WindowSurface>;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+type Display = support::Backend;
 
 /// The `#version` line for desktop OpenGL, or for OpenGL ES with default precisions.
 fn header(display: &Display, desktop: u32, es: u32) -> String {
@@ -32,7 +35,7 @@ fn build_program(display: &Display, fragment: &str) -> safegl::Program {
 }
 
 fn pixel(texture: &Texture2d) -> (u8, u8, u8, u8) {
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = texture.read().unwrap();
     data[0][0]
 }
 
@@ -40,7 +43,8 @@ fn pixel(texture: &Texture2d) -> (u8, u8, u8, u8) {
 fn incomplete_framebuffer() {
     let display = support::build_display();
 
-    // shared-exponent textures can't be rendered to
+    // shared-exponent textures can't be rendered to, which SafeGL knows before OpenGL finds the
+    // framebuffer incomplete
     let texture = Texture2d::empty_with_format(
         &display,
         UncompressedFloatFormat::F9F9F9,
@@ -51,7 +55,7 @@ fn incomplete_framebuffer() {
     .unwrap();
     assert!(matches!(
         SimpleFrameBuffer::new(&display, &texture),
-        Err(ValidationError::Incomplete { .. })
+        Err(ValidationError::FormatNotRenderable)
     ));
     display.assert_no_error(None);
 }
@@ -103,9 +107,9 @@ fn blit_copies_pixels_as_they_are() {
             height: 2,
         },
         MagnifySamplerFilter::Nearest,
-    );
+    ).unwrap();
 
-    let data: Vec<Vec<(u8, u8, u8, u8)>> = target.read();
+    let data: Vec<Vec<(u8, u8, u8, u8)>> = target.read().unwrap();
     assert_eq!(data[0][0], (128, 128, 128, 255));
     display.assert_no_error(None);
 }
@@ -148,6 +152,7 @@ fn uniform_block_with_an_instance_name() {
     display.assert_no_error(None);
 }
 
+#[cfg(any(safegl_desktop, safegl_gles32))]
 #[test]
 fn geometry_shader_input() {
     let display = support::build_display();
@@ -158,6 +163,12 @@ fn geometry_shader_input() {
             format!("#version 330\n{stage}")
         }
     };
+    // geometry shaders need OpenGL ES 3.2
+    if !display.is_glsl_version_supported(&safegl::Version(safegl::Api::GlEs, 3, 2))
+        && support::is_gles(&display)
+    {
+        return;
+    }
     let program = safegl::Program::new(
         &display,
         safegl::program::ProgramCreationInput::SourceCode {
@@ -176,13 +187,10 @@ fn geometry_shader_input() {
             transform_feedback_varyings: None,
             outputs_srgb: false,
             uses_point_size: false,
+            locations: Default::default(),
         },
     );
-    // geometry shaders need OpenGL ES 3.2
-    let program = match program {
-        Ok(program) => program,
-        Err(_) => return,
-    };
+    let program = program.unwrap();
     let (vb, _) = support::build_rectangle_vb_ib(&display);
     let texture = Texture2d::empty(&display, 2, 2).unwrap();
 

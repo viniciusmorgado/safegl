@@ -53,8 +53,7 @@ wrong type will result in an error.
 
 */
 use std::error::Error;
-use std::marker::PhantomData;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 use std::rc::Rc;
 use std::{fmt, mem};
 
@@ -73,6 +72,7 @@ use crate::GlObject;
 use crate::TextureExt;
 
 use crate::buffer::Buffer;
+use crate::buffer::BufferAnySlice;
 use crate::buffer::BufferCreationError;
 use crate::buffer::BufferMode;
 use crate::buffer::BufferType;
@@ -81,9 +81,14 @@ use crate::BufferExt;
 
 use crate::uniforms::AsUniformValue;
 use crate::uniforms::UniformValue;
+#[cfg(any(safegl_gl42, safegl_gles32))]
+use crate::uniforms::{ImageUnitAccess, ImageUnitBehavior, ImageUnitError, ImageUnitFormat};
 
 /// Error that can happen while building the texture part of a buffer texture.
+///
+/// New variants can be added without a major version, so matches need a wildcard arm.
 #[derive(Copy, Clone, Debug)]
+#[non_exhaustive]
 pub enum TextureCreationError {
     /// Buffer textures are not supported at all.
     NotSupported,
@@ -93,6 +98,33 @@ pub enum TextureCreationError {
 
     /// The size of the buffer that you are trying to bind exceeds `GL_MAX_TEXTURE_BUFFER_SIZE`.
     TooLarge,
+
+    /// The buffer belongs to another context. OpenGL objects can only be used with the context
+    /// that created them.
+    ContextMismatch,
+
+    /// Buffer textures of a range of their buffer aren't supported: OpenGL 4.3, OpenGL ES 3.2,
+    /// `GL_ARB_texture_buffer_range` or the texture buffer extensions of OpenGL ES are needed.
+    #[cfg(any(safegl_gl43, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles32))))]
+    RangeNotSupported,
+
+    /// The range isn't inside the buffer.
+    #[cfg(any(safegl_gl43, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles32))))]
+    RangeOutOfBounds,
+
+    /// The offset of the range in bytes isn't a multiple of
+    /// `Limits::texture_buffer_offset_alignment`.
+    #[cfg(any(safegl_gl43, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles32))))]
+    MisalignedRange {
+        /// The alignment of the offsets in bytes.
+        alignment: usize,
+    },
+
+    /// The context is lost: nothing can be created in it.
+    ContextLost,
 }
 
 impl fmt::Display for TextureCreationError {
@@ -105,6 +137,17 @@ impl fmt::Display for TextureCreationError {
                 "The requested format is not supported in combination with the given texture buffer type",
             TooLarge =>
                 "The size of the buffer that you are trying to bind exceeds `GL_MAX_TEXTURE_BUFFER_SIZE`",
+            ContextMismatch =>
+                "The buffer belongs to another context",
+            #[cfg(any(safegl_gl43, safegl_gles32))]
+            RangeNotSupported =>
+                "Buffer textures of a range of their buffer are not supported by the backend",
+            #[cfg(any(safegl_gl43, safegl_gles32))]
+            RangeOutOfBounds => "The range isn't inside the buffer",
+            #[cfg(any(safegl_gl43, safegl_gles32))]
+            MisalignedRange { .. } =>
+                "The offset of the range isn't a multiple of the alignment of buffer texture offsets",
+            ContextLost => "The context is lost",
         };
         fmt.write_str(desc)
     }
@@ -185,6 +228,22 @@ where
     buffer: Buffer<[T]>,
     texture: glow::Texture,
     ty: BufferTextureType,
+    // the elements of the buffer that the texture reads
+    range: Range<usize>,
+}
+
+/// Returns `TextureCreationError::NotSupported` without buffer textures, which are core in
+/// OpenGL 3.1 and OpenGL ES 3.2, before a buffer of the type that they need is created.
+fn check_supported<F: ?Sized>(facade: &F) -> Result<(), CreationError>
+where
+    F: Facade,
+{
+    use crate::CapabilitiesSource;
+
+    match facade.get_context().get_capabilities().max_texture_buffer_size {
+        Some(_) => Ok(()),
+        None => Err(TextureCreationError::NotSupported.into()),
+    }
 }
 
 impl<T> BufferTexture<T>
@@ -254,6 +313,7 @@ where
     where
         F: Facade,
     {
+        check_supported(facade)?;
         let buffer = Buffer::new(facade, data, BufferType::TextureBuffer, mode)?;
         BufferTexture::from_buffer(facade, buffer, ty).map_err(|(e, _)| e.into())
     }
@@ -320,6 +380,7 @@ where
     where
         F: Facade,
     {
+        check_supported(facade)?;
         let buffer = Buffer::empty_array(facade, BufferType::TextureBuffer, len, mode)?;
         BufferTexture::from_buffer(facade, buffer, ty).map_err(|(e, _)| e.into())
     }
@@ -333,13 +394,68 @@ where
     where
         F: Facade,
     {
+        BufferTexture::from_buffer_impl(context, buffer, None, ty)
+    }
+
+    /// Builds a new buffer texture that reads the elements `range` of a buffer, whose ownership
+    /// it takes (`glTexBufferRange`). The other elements stay usable through the buffer, for
+    /// instance by other buffer textures built from slices of copies, or as vertices.
+    ///
+    /// The offset of the range in bytes must be a multiple of
+    /// `Limits::texture_buffer_offset_alignment`, often 16 or 256. Needs OpenGL 4.3, OpenGL ES
+    /// 3.2, `GL_ARB_texture_buffer_range` or the texture buffer extensions of OpenGL ES.
+    #[cfg(any(safegl_gl43, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles32))))]
+    pub fn from_buffer_range<F: ?Sized>(
+        context: &F,
+        buffer: Buffer<[T]>,
+        range: Range<usize>,
+        ty: BufferTextureType,
+    ) -> Result<BufferTexture<T>, (TextureCreationError, Buffer<[T]>)>
+    where
+        F: Facade,
+    {
+        BufferTexture::from_buffer_impl(context, buffer, Some(range), ty)
+    }
+
+    fn from_buffer_impl<F: ?Sized>(
+        context: &F,
+        buffer: Buffer<[T]>,
+        range: Option<Range<usize>>,
+        ty: BufferTextureType,
+    ) -> Result<BufferTexture<T>, (TextureCreationError, Buffer<[T]>)>
+    where
+        F: Facade,
+    {
         let context = context.get_context();
+
+        // OpenGL objects can only be used with the context that created them
+        if !Rc::ptr_eq(context, buffer.get_context()) {
+            return Err((TextureCreationError::ContextMismatch, buffer));
+        }
+
         let mut ctxt = context.make_current();
 
-        // checking capabilities
-        if buffer.get_size() / mem::size_of::<T>()
-            > ctxt.capabilities.max_texture_buffer_size.unwrap() as usize
-        {
+        // checking capabilities, which are only known if buffer textures are supported
+        let max_size = match ctxt.capabilities.max_texture_buffer_size {
+            Some(max_size) => max_size as usize,
+            None => return Err((TextureCreationError::NotSupported, buffer)),
+        };
+        #[cfg(any(safegl_gl43, safegl_gles32))]
+        if let Some(range) = &range {
+            let alignment = match ctxt.capabilities.limits.texture_buffer_offset_alignment {
+                Some(alignment) => alignment.max(1) as usize,
+                None => return Err((TextureCreationError::RangeNotSupported, buffer)),
+            };
+            if range.start > range.end || range.end > buffer.len() {
+                return Err((TextureCreationError::RangeOutOfBounds, buffer));
+            }
+            if (range.start * mem::size_of::<T>()) % alignment != 0 {
+                return Err((TextureCreationError::MisalignedRange { alignment }, buffer));
+            }
+        }
+        let range = range.unwrap_or(0..buffer.len());
+        if range.len() > max_size {
             return Err((TextureCreationError::TooLarge, buffer));
         }
 
@@ -414,10 +530,13 @@ where
         // now the texture creation
         debug_assert_eq!(buffer.get_offset_bytes(), 0);
         // reserving the ID
-        let id = unsafe {
-            ctxt.glow
-                .create_texture()
-                .expect("failed to create a texture")
+        // the objects of a lost context are gone, whether the browser creates them or not
+        if ctxt.objects_lost() {
+            return Err((TextureCreationError::ContextLost, buffer));
+        }
+        let id = match unsafe { ctxt.glow.create_texture() } {
+            Ok(id) => id,
+            Err(_) => return Err((TextureCreationError::ContextLost, buffer)),
         };
 
         // binding the texture
@@ -427,8 +546,37 @@ where
             ctxt.state.texture_units[act].texture = Some(id);
         }
 
-        // binding the buffer
-        if ctxt.version.0 == Api::Gl || ctxt.version >= &Version(Api::GlEs, 3, 2) {
+        // binding the buffer, or the range of it
+        let size = mem::size_of::<T>();
+        let (offset, length) = ((range.start * size) as isize, (range.len() * size) as isize);
+        if range != (0..buffer.len()) {
+            unsafe {
+                let name = buffer.get_id().raw_name();
+                if ctxt.version >= &Version(Api::Gl, 4, 3)
+                    || ctxt.version >= &Version(Api::GlEs, 3, 2)
+                    || ctxt.extensions.gl_arb_texture_buffer_range
+                {
+                    ctxt.extra
+                        .TexBufferRange(gl::TEXTURE_BUFFER, internal_format, name, offset, length);
+                } else if ctxt.extensions.gl_ext_texture_buffer {
+                    ctxt.extra.TexBufferRangeEXT(
+                        gl::TEXTURE_BUFFER,
+                        internal_format,
+                        name,
+                        offset,
+                        length,
+                    );
+                } else {
+                    ctxt.extra.TexBufferRangeOES(
+                        gl::TEXTURE_BUFFER,
+                        internal_format,
+                        name,
+                        offset,
+                        length,
+                    );
+                }
+            }
+        } else if ctxt.version.0 == Api::Gl || ctxt.version >= &Version(Api::GlEs, 3, 2) {
             unsafe {
                 ctxt.glow
                     .tex_buffer(glow::TEXTURE_BUFFER, internal_format, Some(buffer.get_id()));
@@ -459,6 +607,7 @@ where
             buffer,
             ty,
             texture: id,
+            range,
         })
     }
 }
@@ -500,7 +649,9 @@ where
         }
 
         unsafe {
-            ctxt.glow.delete_texture(self.texture);
+            if !ctxt.objects_lost() {
+                ctxt.glow.delete_texture(self.texture);
+            }
         }
     }
 }
@@ -515,8 +666,68 @@ where
         BufferTextureRef {
             texture: self.texture,
             ty: self.ty,
-            marker: PhantomData,
+            // the whole buffer, a conservative choice for the barriers and fences of a range
+            buffer: self.buffer.as_slice_any(),
         }
+    }
+
+    /// Returns the elements of the buffer that the texture reads, all of them unless it was
+    /// built with `from_buffer_range`.
+    #[inline]
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
+
+    /// Builds a marker that binds the buffer texture to an image unit, which `imageBuffer`,
+    /// `iimageBuffer` and `uimageBuffer` uniforms read and write with `imageLoad`,
+    /// `imageStore` and the image atomic functions.
+    ///
+    /// `format` must have the size of the elements of the buffer, or
+    /// `ImageUnitError::BadFormatClass` is returned. Shader writes to the buffer are made visible
+    /// to the later uses of the buffer, like those of storage buffers.
+    #[cfg(any(safegl_gl42, safegl_gles32))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl42, safegl_gles32))))]
+    pub fn image_unit(
+        &self,
+        format: ImageUnitFormat,
+    ) -> Result<BufferImageUnit<'_>, ImageUnitError> {
+        let bits = mem::size_of::<T>() * 8;
+        if bits != format.get_total_bits() {
+            return Err(ImageUnitError::BadFormatClass(bits, format.get_total_bits()));
+        }
+        Ok(BufferImageUnit {
+            texture: self.as_buffer_texture_ref(),
+            behavior: ImageUnitBehavior {
+                format,
+                ..Default::default()
+            },
+        })
+    }
+}
+
+/// A buffer texture bound to an image unit. See `BufferTexture::image_unit`.
+#[cfg(any(safegl_gl42, safegl_gles32))]
+#[cfg_attr(docsrs, doc(cfg(any(safegl_gl42, safegl_gles32))))]
+#[derive(Copy, Clone)]
+pub struct BufferImageUnit<'a> {
+    texture: BufferTextureRef<'a>,
+    behavior: ImageUnitBehavior,
+}
+
+#[cfg(any(safegl_gl42, safegl_gles32))]
+impl<'a> BufferImageUnit<'a> {
+    /// Sets how the shader accesses the image. By default it reads and writes it.
+    pub fn set_access(mut self, access: ImageUnitAccess) -> BufferImageUnit<'a> {
+        self.behavior.access = access;
+        self
+    }
+}
+
+#[cfg(any(safegl_gl42, safegl_gles32))]
+impl<'a> AsUniformValue for BufferImageUnit<'a> {
+    #[inline]
+    fn as_uniform_value(&self) -> UniformValue<'_> {
+        UniformValue::BufferImage(self.texture, self.behavior)
     }
 }
 
@@ -526,7 +737,6 @@ where
 {
     #[inline]
     fn as_uniform_value(&self) -> UniformValue<'_> {
-        // FIXME: handle `glMemoryBarrier` for the buffer
         UniformValue::BufferTexture(self.as_buffer_texture_ref())
     }
 }
@@ -537,7 +747,6 @@ where
 {
     #[inline]
     fn as_uniform_value(&self) -> UniformValue<'_> {
-        // FIXME: handle `glMemoryBarrier` for the buffer
         UniformValue::BufferTexture(self.as_buffer_texture_ref())
     }
 }
@@ -547,7 +756,8 @@ where
 pub struct BufferTextureRef<'a> {
     texture: glow::Texture,
     ty: BufferTextureType,
-    marker: PhantomData<&'a ()>,
+    // the buffer that the texture reads, whose shader writes must be visible to it
+    buffer: BufferAnySlice<'a>,
 }
 
 impl<'a> BufferTextureRef<'a> {
@@ -566,7 +776,7 @@ impl<'a> TextureExt for BufferTextureRef<'a> {
 
     #[inline]
     fn get_context(&self) -> &Rc<Context> {
-        unimplemented!(); // TODO:
+        self.buffer.get_context()
     }
 
     #[inline]
@@ -588,8 +798,16 @@ impl<'a> TextureExt for BufferTextureRef<'a> {
         gl::TEXTURE_BUFFER
     }
 
-    fn prepare_for_access(&self, _: &mut CommandContext<'_>, access_type: crate::TextureAccess) {
-        // TODO: Right now this type of texture cannot be used in an image unit
+    fn prepare_for_access(&self, ctxt: &mut CommandContext<'_>, access_type: crate::TextureAccess) {
+        // buffer textures are sampled or bound to image units, never attached to framebuffers
+        match access_type {
+            crate::TextureAccess::TextureFetch => self.buffer.prepare_for_texture_fetch(ctxt),
+            #[cfg(any(safegl_gl42, safegl_gles32))]
+            crate::TextureAccess::ImageUnit { will_write } => {
+                self.buffer.prepare_for_image_access(ctxt, will_write)
+            }
+            _ => (),
+        }
     }
 }
 
@@ -629,7 +847,7 @@ pub enum TextureBufferContentType {
 }
 
 /// Trait for data types that can be interpreted by a buffer texture.
-pub unsafe trait TextureBufferContent: BufferContent {
+pub unsafe trait TextureBufferContent: BufferContent + crate::buffer::AnyBitPattern {
     /// Returns the enumeration corresponding to elements of this data type.
     fn get_type() -> TextureBufferContentType;
 }

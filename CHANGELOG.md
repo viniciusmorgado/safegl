@@ -5,6 +5,1117 @@ All notable changes to this project are documented in this file. Versions follow
 
 ## [Unreleased]
 
+Breaking changes:
+
+- `Blend::alpha_blending` blends the alpha channel with `source + destination × (1 - source
+  alpha)` instead of `source alpha × source alpha + destination × (1 - source alpha)`, so the alpha
+  of the target is the coverage of what was drawn over it (glium#1844). Code that reads back or
+  composites the alpha of targets drawn with it sees higher, correct alphas.
+- Samplers repeat textures by default (`SamplerWrapFunction::Repeat`), like OpenGL and like textures
+  used without a sampler, instead of mirroring them (glium#1967, glium#1536). To keep the previous
+  behavior, call `.wrap_function(SamplerWrapFunction::Mirror)` on the sampler.
+- `Vertex` is an unsafe trait, since SafeGL trusts its layout to read the vertices (glium#1684).
+  `implement_vertex!` is unchanged; manual implementations become `unsafe impl Vertex for ...`.
+- Buffers can only be created without data (`Buffer::empty*`, `VertexBuffer::empty*`,
+  `UniformBuffer::empty*`, ...), invalidated, read or mapped for reading when their content
+  implements the new unsafe trait `buffer::AnyBitPattern`, which says that every bit pattern is a
+  valid value. The content of such buffers is undefined, so reading it as `bool`, `char` or a
+  reference was undefined behavior, and an empty buffer of `TextureHandle`s made the GPU use
+  garbage handles (glium#1083). The trait is implemented for integers, floats, and arrays, slices
+  and tuples of them; implement it for your structs with
+  `implement_any_bit_pattern!(Struct, field1, field2, ...)` (all fields, or their indices for
+  tuple structs), which checks every field at compile time. `Index`, `PixelValue` and
+  `TextureBufferContent` require it, and `Content::read` requires it.
+- `UniformBlock` is an unsafe trait, since the GPU trusts the layout it describes, including the
+  texture handles in it. `implement_uniform_block!` is unchanged; manual implementations become
+  `unsafe impl UniformBlock for ...`. `UniformValue::Block` can no longer be built directly: use
+  `UniformValue::block(buffer_slice)`, which checks the layout with the type of the buffer, or the
+  unsafe `UniformValue::block_unchecked`.
+- `get()` on queries and on `debug::TimestampQuery` returns `Result<_, QueryResultError>`, with
+  `QueryResultError::ContextLost` when the OpenGL context has been lost, since the result is lost
+  with it (glium#1286); `is_ready()` returns `false` then. Add `.unwrap()` or `?` to the calls.
+- `SamplesPassedQuery`, `TimeElapsedQuery`, `PrimitivesGeneratedQuery` and
+  `TransformFeedbackPrimitivesWrittenQuery` return `u64` results instead of `u32`: 32 bits of
+  nanoseconds overflow after 4.3 seconds, and counters can exceed them too.
+- `DrawError::RasterizerDiscardNotSupported` is removed: `draw_primitives: false` works on OpenGL
+  ES 3.0 and above, where `GL_RASTERIZER_DISCARD` is core, instead of returning that error.
+- OpenGL objects can only be used with the context that created them, and SafeGL now checks it
+  everywhere instead of using whatever object has the same name in the other context
+  (glium#24): draws and compute dispatches return `DrawError::ContextMismatch`, framebuffers
+  `ValidationError::ContextMismatch`, copies `CopyError::ContextMismatch` and
+  `CopyImageError::ContextMismatch`, buffer textures and transform feedback sessions their own
+  `ContextMismatch`, and texture transfers `UploadError::ContextMismatch` and
+  `ReadError::ContextMismatch`. `LinearSyncFence::into_sync_fence` returns the fence when given
+  another context.
+- The blit methods of `Surface` (`blit_color`, `blit_whole_color_to`, `fill`, `blit_from_*`,
+  `blit_buffers_from_*`) return `Result<(), BlitError>`: a source from another context, a depth or
+  stencil blit with a linear filter (which used to panic) and a blit from an external framebuffer
+  to a surface that can't receive it (which used to panic too) are errors. `blit_from_frame` and
+  `blit_buffers_from_frame` take the context whose default framebuffer is the source.
+- `UniformValue` has a single `Texture(&TextureAny, Option<SamplerBehavior>)` variant and a single
+  `Image(&TextureAny, ImageUnitBehavior)` variant instead of one per texture type (glium#1035). The
+  kind and dimensions of the texture are checked against the sampler or image type of the uniform
+  at draw time, which also makes multisample array textures and `usampler1DArray` uniforms work.
+  The image unit behavior is no longer optional: `None` panicked.
+- Sampling a texture with a shadow sampler (`sampler2DShadow`, ...) without a depth comparison in
+  its sampler, or with another sampler and a depth comparison, returns
+  `DrawError::DepthComparisonMismatch`: OpenGL returns undefined values then.
+- `ComputeShader::execute` and `execute_indirect` return `Result<(), DrawError>` instead of
+  panicking on uniform errors, on unsupported compute shaders
+  (`DrawError::ComputeShadersNotSupported`), on too many work groups
+  (`DrawError::WorkGroupCountTooLarge`, which also allows the maximum itself now) and on unaligned
+  indirect offsets.
+- Texture writes (`write`, `write_compressed_data`, `raw_write`, `raw_upload_from_pixel_buffer*`)
+  return `Result<(), texture::UploadError>`, and texture reads (`read`, `read_to_pixel_buffer`,
+  `raw_read`, `raw_read_to_pixel_buffer`) return `Result<_, ReadError>`, instead
+  of panicking on regions out of the texture, data whose size doesn't match (glium#1875),
+  unsupported formats, multisample textures, small pixel buffers and lost contexts. Add `.unwrap()`
+  or `?` to the calls.
+- A transform feedback session must be used with the program it was built for, or the draw
+  returns `DrawError::TransformFeedbackProgramMismatch`.
+- `UniformType` has an `Unknown(u32)` variant for the types of vendor extensions, which no value
+  can be bound to, instead of panicking at program creation.
+- `TextureCreationError` of buffer textures, `CopyError`, `CopyImageError`, `ReadError`,
+  `ValidationError`, `TransformFeedbackSessionCreationError` and `DrawError` have new variants.
+- Every uniform of a program must have a value when drawing with it (glium#1388). Samplers,
+  images, uniform blocks, shader storage blocks and atomic counter buffers must be given for every
+  draw command, since their bindings are shared between programs, or the draw returns
+  `DrawError::UniformBindingMissing`. Other uniforms keep their value between draw commands, but
+  must have been given one once, or the draw returns `DrawError::UniformMissing`; pass
+  `uniforms::Keep` to keep the initializer of the shader instead. Every stage with subroutine
+  uniforms needs all of them, even when none was given. Giving a value to a member of a block by
+  name returns `DrawError::UniformBlockMember` instead of panicking.
+- Textures created with `new` have no mipmaps, whatever their format: use
+  `with_mipmaps(facade, data, MipmapsOption::AutoGeneratedMipmaps)` to have them (glium#843).
+  Mipmaps take memory and time, and textures drawn at their size don't need them. Creating
+  a texture with `AutoGeneratedMipmaps` in a format whose mipmaps the backend can't generate
+  returns `TextureCreationError::MipmapsNotSupported` instead of silently creating a single level,
+  and `generate_mipmaps` is safe and returns that error for such textures and multisample ones.
+- Drawing patches with a program that has no tessellation evaluation shader returns
+  `DrawError::PatchesWithoutTessellation`, and drawing other primitives with a tessellation program
+  returns `DrawError::TessellationWithoutPatches`, instead of raising `GL_INVALID_OPERATION`: the
+  checks were disabled. Drawing to a `MultiOutputFrameBuffer` whose program has no output for one
+  of its attachments returns `DrawError::FragmentOutputMissing` instead of panicking.
+- The unsafe `unchecked_read` and `unchecked_read_to_pixel_buffer` of textures are replaced by the
+  safe `read_as` and `read_to_pixel_buffer_as`: an unsupported pixel format returns
+  `ReadError::OutputFormatNotSupported` instead of invalid data. Read floating-point textures
+  exactly with `read_as::<_, (f32, f32, f32, f32)>()` (glium#1502).
+- There can only be one `Frame` of a context at a time (glium#1005): `Frame::new` returns
+  `Result<Frame, FrameError>`, `draw()` panics with a message while the previous frame isn't
+  finished, and the new `try_draw()` returns `FrameError::AlreadyDrawing` instead. A second frame
+  drew to the same back buffer, and swapped it a second time with undefined content.
+- `Uniforms::visit_values` gives names that live as long as the uniforms (`&'a str`), so that
+  SafeGL can collect the values before it starts to issue commands: implementations of `Uniforms`
+  and `AsUniformValue` can now use SafeGL.
+- On OpenGL ES, which has no `glShaderStorageBlockBinding`, a shader storage block is bound at the
+  binding point that the shader gives it instead of one chosen by SafeGL, which raised
+  `GL_INVALID_OPERATION` on drivers that follow the specification. Two storage blocks with the same
+  `layout(binding = N)` that get a buffer each return the new `DrawError::SharedBindingPoint`
+  there; give them different binding points.
+- On OpenGL ES, which can't change the unit of an image uniform, an image is bound to the unit
+  that the shader gives it with `layout(binding = N)` instead of one chosen by SafeGL with
+  `glUniform1i`, which raised `GL_INVALID_OPERATION` and left the image unbound. Two image
+  uniforms with the same binding return `DrawError::SharedBindingPoint` there. The reflected
+  `Uniform` gets the `binding` field, the unit of the shader for images.
+- SafeGL only supports the core profile of desktop OpenGL: a compatibility profile context is
+  refused with `IncompatibleOpenGl`. `SimpleWindowBuilder`, and the new
+  `backend::glutin::context_attributes_builder`, request the core profile explicitly. `Profile`,
+  `Capabilities::profile` and `Context::get_opengl_profile` are removed. The minimum desktop
+  version is OpenGL 4.0 instead of 4.1, and `IncompatibleOpenGl` displays why the context was
+  refused.
+- SafeGL uses desktop contexts as forward-compatible ones, which have no wide lines: a
+  `line_width` above 1 pixel returns the new `DrawError::LineWidthNotSupported` on desktop
+  OpenGL, and so does a width that isn't positive everywhere. OpenGL ES still draws wider lines.
+- The code and APIs of OpenGL versions below 4.0 and of OpenGL ES 2 are removed:
+  - `texture::{is_texture_2d_supported, is_texture_3d_supported, is_texture_2d_array_supported,
+    is_cubemaps_supported}`, `framebuffer::is_dimensions_mismatch_supported` and
+    `vertex::is_transform_feedback_supported`, which always returned `true`, and
+    `TransformFeedbackSessionCreationError::NotSupported`;
+  - `SyncFence::new` returns the fence and `per_instance()` the `PerInstance` directly, without
+    `SyncNotSupportedError` and `InstancingNotSupported`, which never happened;
+  - `DrawError::SamplersNotSupported`, `DrawError::TransformFeedbackNotSupported`,
+    `ProgramCreationError::TransformFeedbackNotSupported` and `PointSizeNotSupported`, which
+    nothing returned;
+  - `AttributeType::I10I10I10I2` and `U10U10U10U2`, which only existed on OpenGL ES 2;
+  - the `ExtensionsList` fields of 84 extensions that are core in every supported version, or
+    only existed for OpenGL ES 2 and the compatibility profile;
+  - GLSL 1.10 to 1.30, which the core profile doesn't accept, from the supported versions.
+
+  `Context::insert_debug_marker` uses `glDebugMessageInsert` (OpenGL 4.3, OpenGL ES 3.2 or
+  `GL_KHR_debug`) instead of `GL_GREMEDY_string_marker`.
+- Before OpenGL ES 3.2, without `GL_EXT_geometry_shader` or `GL_OES_geometry_shader`, a draw
+  with a transform feedback session must be a draw without indices of points, lines or
+  triangles lists, or it returns the new `DrawError::TransformFeedbackDrawNotSupported`:
+  OpenGL ES raised `GL_INVALID_OPERATION` and captured nothing.
+- The Cargo features are levels, one per version: `gl40` to `gl46` for desktop OpenGL (core
+  profile), `gles30` to `gles32` for OpenGL ES, and `webgl` for WebGL 2 in browsers. A level is a
+  ceiling: the API of the versions above it doesn't compile, the API that only desktop OpenGL has
+  needs a desktop level, and the API that only OpenGL ES has needs an OpenGL ES level. At most one
+  level of each chain can be selected, a desktop and an OpenGL ES level together give both APIs,
+  and without any level the level is `gl40`; no level implies another. Two levels of a chain, a
+  desktop or OpenGL ES level for `wasm32-unknown-unknown`, or no `webgl` level there are compile
+  errors that name the levels. The previous features change meaning: `gl46`, the default, enabled
+  every API, and `gl41` and `gles30` were fallbacks. `gl46` compiles for macOS, where creating its
+  context fails with a message that explains that macOS stops at OpenGL 4.1.
+- `backend::glutin::level_context_apis()` replaces `tier_context_apis()`: it returns the versions
+  of the selected levels, the desktop one then the OpenGL ES one, instead of falling back from
+  OpenGL 4.6 to 4.1 and to OpenGL ES 3.0. `SimpleWindowBuilder` requests them.
+- The API is gated by the levels that have it:
+  - the desktop levels: `DrawParameters::{point_size, clip_planes_bitmask, polygon_mode,
+    multisampling, time_elapsed_query, condition, smooth, provoking_vertex}`, `Depth::clamp`,
+    `PolygonOffset::{point, line}`, `PolygonMode`, `Smooth`, `ProvokingVertex`, `DepthClamp`,
+    `ConditionalRendering`, `SamplesPassedQuery`, `TimeElapsedQuery`, 1D textures and their
+    support checks, subroutines (`UniformValue::Subroutine`, `Program::get_subroutine_uniforms`,
+    `program::is_subroutine_supported`, `SubroutineData`, `SubroutineUniform`), double-precision
+    and 64-bit integer uniforms and `RawUniformValue`s, 64-bit and
+    `F10F11F11UnsignedIntReversed` vertex attributes, and bindless textures;
+  - `gl41`: `f64` vertex attributes;
+  - `gl41` or `gles30`: program binaries (`Program::get_binary`, `ComputeShader::get_binary` and
+    `from_binary`, `ProgramCreationInput::Binary`, `program::Binary`, `GetBinaryError`,
+    `program::is_binary_supported`);
+  - a desktop level or `gles32`: geometry and tessellation shaders, the adjacency and `Patches`
+    primitives, `DrawParameters::{outputs, sample_shading, primitives_generated_query}`,
+    `OutputState`, `PrimitivesGeneratedQuery`, `SamplerWrapFunction::BorderClamp`,
+    `Sampler::border_color`, `BorderColor`, buffer textures, and cube map array and 2D
+    multisample array textures. At the other levels, the geometry and tessellation sources of
+    `ProgramCreationInput::SourceCode` and `Program::from_source` have the type
+    `program::NotInLevel` (see the new `program::StageSource`), which only accepts `None`;
+  - a desktop level or `gles31`: `DrawParameters::sample_mask` and 2D multisample textures;
+  - `gl44` or `gles32`: stencil textures; `gl44`: `SamplerWrapFunction::MirrorClamp`;
+  - `gles32`: `DrawParameters::primitive_bounding_box`;
+  - `gl43`, `gles30` or `webgl`: framebuffer invalidation (`invalidate`, `invalidate_rect` and
+    `InvalidateAttachments`);
+  - the API that needed the `gl46` feature: atomic counters and image units at `gl42` or
+    `gles31`; compute shaders, shader storage blocks and `EmptyFrameBuffer` at `gl43` or `gles31`;
+    multidraw indirect at `gl43`; `copy_image` at `gl43` or `gles32`; texture clears and query
+    buffers at `gl44`; texture barriers and clip control at `gl45`; SPIR-V and the polygon offset
+    clamp at `gl46`.
+
+  The `DrawError`s of these features exist at the same levels. Texture formats and the other
+  values that describe what the driver has stay checked at runtime, and so do the extensions.
+- `DrawCommandIndices::base_vertex` is an `i32`, like the base vertex of OpenGL, so that it can
+  be negative.
+- At the `gl46` level, `IndicesSource::MultidrawArray` and `IndicesSource::MultidrawElement` have
+  a `draw_count` field.
+- The query of `ConditionalRendering` is a `ConditionQuery`, which can also be a transform
+  feedback overflow query; `(&query).into()` still builds it from the samples queries, and from a
+  `SamplesQueryParam`.
+- `Capabilities` is `#[non_exhaustive]`, and has a `limits` field: code that builds it or
+  destructures it without `..` doesn't compile anymore. Reading its fields is unchanged.
+- `RenderBufferCreationError` is `#[non_exhaustive]` and has two new variants: render buffers
+  larger than `Limits::max_renderbuffer_size` return `DimensionsNotSupported`, and those with more
+  samples than `Limits::max_samples` or than their format has return `SamplesNotSupported`,
+  instead of being created without storage and failing when drawn to.
+- `Capabilities::can_lose_context: bool` is replaced by `Capabilities::reset_notification`, a
+  `ResetNotificationStrategy` (`NoResetNotification` or `LoseContextOnReset`).
+  `Context::is_context_loss_possible()` is unchanged.
+- `DebugCallbackBehavior` has a `Log` variant (`gl43`, `gles32`), so matches on it need an arm for
+  it at these levels.
+- `ConditionalRendering` has an `inverted` field at the `gl45` level, and `ToBufferError` has a
+  `ContextMismatch` variant: a query refuses to write to a buffer of another context.
+- `DrawParameters::primitive_restart_index: bool` is replaced by `primitive_restart`, a
+  `PrimitiveRestart` (`Disabled`, `FixedIndex`, or `Index(u32)` on desktop OpenGL), and
+  `DrawError::FixedIndexRestartingNotSupported` is replaced by
+  `PrimitiveRestartIndexNotSupported`, for `Index` on OpenGL ES: restarting at the largest index
+  works on every desktop driver now.
+- The third field of `VerticesSource::VertexBuffer` is an `InstanceRate` (`PerVertex` or
+  `PerInstance(divisor)`) instead of a `bool`.
+- `AttributeType` has the `U8U8U8U8Bgra`, `I2I10I10I10ReversedBgra` and `U2U10U10U10ReversedBgra`
+  variants at the desktop levels, `VerticesSource` a `Constant` variant, and `DrawError` an
+  `AttributeProvidedTwice` variant.
+- The draw command buffers and their `IndicesSource` variants exist at the levels with indirect
+  draws (`any(desktop, gles31)`), and the variants have a `command_offset` field; drawing all the
+  commands of a buffer with `with_primitive_type` and `with_index_buffer` stays at `gl43`.
+  `DrawError` has `IndirectDrawsNotSupported`, `MultidrawNotSupported` and
+  `IndirectDrawWithTransformFeedback` variants, and indirect buffers can be created on OpenGL 4.0
+  to 4.2 and OpenGL ES 3.1 without multidraw. `IndicesSource` also has `NoIndicesRanges` and
+  `IndexBufferRanges` variants at the desktop levels, and `DrawError` `DrawRangesNotSupported`,
+  `DrawRangeOutOfBounds` and `InstancedDrawRangesNotSupported` variants.
+- `DrawParameters::primitives_generated_query` and `transform_feedback_primitives_written_query`
+  are replaced by `primitives_generated_queries` and
+  `transform_feedback_primitives_written_queries`, slices of queries of different vertex streams:
+  write `&[&query]` instead of `Some(&query)`.
+- `vertex::TransformFeedbackSession` is replaced by `vertex::TransformFeedback`, a transform
+  feedback object built with `TransformFeedback::new(facade, program)` and given the buffers of
+  the program with `with_buffer(buffer)`; `TransformFeedbackSessionCreationError` becomes
+  `TransformFeedbackCreationError`. A draw without the object pauses its capture instead of ending
+  it. `IndicesSource` has a `TransformFeedback` variant at the desktop levels, and `DrawError` has
+  `TransformFeedbackBuffersMissing`, `TransformFeedbackPrimitivesMismatch`,
+  `CapturedVerticesLost`, `CapturedVerticesOutOfBounds` and `CapturedVerticesDrawNotSupported`
+  variants.
+- `DrawParameters::multisampling`, `alpha_to_coverage`, `sample_shading` and `sample_mask` move
+  into `DrawParameters::multisample`, a `draw_parameters::MultisampleState` with the fields
+  `enabled` (formerly `multisampling`), `alpha_to_coverage`, `sample_shading` and `sample_mask`:
+  write `multisample: MultisampleState { alpha_to_coverage: true, ..Default::default() }`.
+  `DrawError` has an `AlphaToOneNotSupported` variant at the desktop levels.
+- `program::BlockLayout::Array` and `DynamicSizedArray` have a `stride` field, the distance
+  between their elements reflected from OpenGL (`GL_UNIFORM_ARRAY_STRIDE`, `GL_ARRAY_STRIDE`,
+  `GL_TOP_LEVEL_ARRAY_STRIDE`). `uniforms::LayoutMismatchError` is `#[non_exhaustive]`, and a
+  Rust array whose elements are closer than the ones of the block, like a `[f32; N]` for the
+  `float` array of a `std140` block, returns its new `StrideMismatch` variant instead of being
+  bound with its data read at the wrong offsets.
+- `texture::UploadError` is `#[non_exhaustive]`, and writing a region of a compressed texture
+  that doesn't start on the blocks of its format, or doesn't end on them or on the edge of the
+  image, returns its new `MisalignedBlocks` variant instead of an OpenGL error.
+- `ReadError` is `#[non_exhaustive]`, with the `NotSupported` and `MisalignedBlocks` variants.
+  `TextureAnyMipmap::read_box` reads a box of a level of any texture but a multisample one,
+  depth, stencil, integer and compressed (decompressed) ones included, converted to a pixel type
+  (`gl45`, `glGetTextureSubImage`; OpenGL 4.5 or `GL_ARB_get_texture_sub_image` at runtime),
+  `read_volume` a whole level into a `Texture3dDataSink`, whose `Vec<Vec<Vec<P>>>`
+  implementation reached `unimplemented!()`, and `read_compressed_box` the blocks of a box of a
+  compressed texture as they are stored (`glGetCompressedTextureSubImage`).
+- `BlitError` is `#[non_exhaustive]`, and blitting the color of an `EmptyFrameBuffer` returns
+  its new `NoColorBuffer` variant instead of reaching `unimplemented!()`.
+- `TextureAnyImage::raw_clear_buffer` returns `Result<(), framebuffer::ClearBufferError>`
+  instead of panicking when the value doesn't match the kind of the texture, and clears depth,
+  stencil and depth-stencil textures too (`ClearBufferData::{Depth, Stencil, DepthStencil}`, and
+  an `f32` for a depth), where it reached `unimplemented!()`. `framebuffer::ClearBufferData` and
+  `ClearBufferError` are exported. Clears of single attachments ignore the scissor box, the write
+  masks, the rasterizer discard, the conditional rendering and the sRGB conversion that earlier
+  draws left. `MultiOutputFrameBuffer::clear_output` clears the attachment of one output,
+  integer attachments included.
+- `texture::Dimensions` is `#[non_exhaustive]`, with a `TextureRectangle` variant for the
+  rectangle textures of desktop OpenGL: `TextureRectangle`, `SrgbTextureRectangle`,
+  `IntegralTextureRectangle`, `UnsignedTextureRectangle`, `DepthTextureRectangle` and
+  `DepthStencilTextureRectangle` (`desktop`), sampled by `sampler2DRect` uniforms with
+  coordinates in texels. They have a single level (`TextureCreationError::MipmapsNotSupported`
+  otherwise), are created clamped, and their `sampled()` clamps them and filters them without
+  mipmaps; a sampler that repeats them or uses mipmaps returns
+  `DrawError::RectangleTextureSampler`.
+- `UniformValue` and `uniforms::ImageUnitError` are `#[non_exhaustive]`. Multisample textures
+  can be bound to image units (`image_unit()`, `image2DMS` uniforms, `gl42`; up to
+  `Limits::max_image_samples` samples, beyond which `ImageUnitError::TooManySamples` is
+  returned), and buffer textures too (`BufferTexture::image_unit`, `BufferImageUnit`,
+  `UniformValue::BufferImage`, `imageBuffer` uniforms; `any(gl42, gles32)`), whose shader
+  writes are made visible to the later uses of the buffer. `ImageUnit::new` returns
+  `ImageUnitError::GetFormat` instead of panicking when the format of the texture can't be
+  queried.
+- `texture::buffer_texture::TextureCreationError` is `#[non_exhaustive]`, and
+  `BufferTexture::from_buffer_range` builds a buffer texture that reads a range of its buffer
+  (`any(gl43, gles32)`, `glTexBufferRange`; OpenGL 4.3, OpenGL ES 3.2,
+  `GL_ARB_texture_buffer_range` or the texture buffer extensions of OpenGL ES at runtime), whose
+  offset must be a multiple of `Limits::texture_buffer_offset_alignment`
+  (`TextureCreationError::{RangeNotSupported, RangeOutOfBounds, MisalignedRange}`).
+  `BufferTexture::range` returns it.
+- `texture::CompressedFormat` and `CompressedSrgbFormat` are `#[non_exhaustive]`, and have the
+  ETC2 and EAC formats of mobile GPUs: `Etc2Rgb8`, `Etc2Rgb8PunchthroughAlpha1`, `Etc2Rgba8Eac`,
+  `EacR11Unsigned`, `EacR11Signed`, `EacRg11Unsigned` and `EacRg11Signed`, and their sRGB
+  variants (`any(gl43, gles30)`; OpenGL 4.3 or `GL_ARB_ES3_compatibility` on desktop OpenGL).
+- `SamplerBehavior` has a `level_of_detail` field, a `uniforms::LevelOfDetail` with the lowest
+  and highest levels of detail (`GL_TEXTURE_MIN_LOD` and `GL_TEXTURE_MAX_LOD`) and, on desktop
+  OpenGL, the bias added to them (`GL_TEXTURE_LOD_BIAS`), set with `Sampler::lod_range` and
+  `Sampler::lod_bias`: struct literals of `SamplerBehavior` need it, or `..Default::default()`.
+- `framebuffer::ValidationError` is `#[non_exhaustive]` too.
+- `DrawError` is `#[non_exhaustive]`: matches on it need a wildcard arm. It has the new variants
+  `LogicOpNotSupported`, `LogicOpWithBlending` and `PointCoordOriginNotSupported` at the desktop
+  levels, and `DualSourceBlendingNotSupported` and `DualSourceBlendingTooManyDrawBuffers`.
+- `program::Attribute` is `#[non_exhaustive]`, with a `component` field: the first component of
+  its location that an attribute declared with `layout(component = N)` reads.
+- `ProgramCreationInput::SourceCode` has a `locations` field, the `program::LinkLocations` given
+  to the linker, which `locations: Default::default()` leaves empty, as before.
+  `ProgramCreationError` is `#[non_exhaustive]`, with the variants
+  `InvalidLinkLocation`, `LinkLocationsNotSupported`, `InvalidSpirvModule`,
+  `ProgramPipelinesNotSupported` and `NoShader`.
+- `program::SpirvEntryPoint` has a `specialization` field, the values of the specialization
+  constants of the module: build it with `SpirvEntryPoint::new(binary, entry_point)`.
+  `SpirvProgram` loses `transform_feedback_varyings` and its builder method, since SPIR-V
+  modules capture with `xfb_buffer` and `xfb_offset`. The resources of programs linked from
+  SPIR-V are reflected from their modules (see the additions): uniform blocks are named after
+  their block, like `Factors`, where some drivers named them after the instance too.
+- `Surface::draw` and `TransformFeedback::new` take `impl Into<program::DrawProgram>`, which
+  `&Program` and `&ProgramPipeline` convert into: callers are unchanged, implementations of
+  `Surface` outside SafeGL change their signature.
+- Two members of a vertex format with the same location return
+  `DrawError::AttributeProvidedTwice` instead of panicking, and `DrawError` has the new variants
+  `AttributeComponentsMismatch` and `IncompleteProgram`.
+- Samplers that the backend can't sample with are refused instead of sampling differently: a
+  `MirrorClamp` or `BorderClamp` wrap function or a border color where they're unsupported fell
+  back to clamping to the edge, and an anisotropy above 1 without anisotropic filtering was
+  ignored. Draws return `DrawError::SamplerNotSupported` with a
+  `uniforms::SamplerNotSupportedError`, and `TextureHandle::new` and `TextureHandle::set` of
+  bindless textures return a `Result`. An anisotropy above the maximum of the backend is still
+  clamped.
+- Multisample textures with a sample count that their format doesn't have return
+  `TextureCreationError::DimensionsNotSupported` instead of raising an OpenGL error.
+  `FormatInfos` is `#[non_exhaustive]`, with `array_multisamples`, the sample counts of 2D
+  multisample array textures.
+- Double vertex attributes (`AttributeType::F64*`) need the `gl41` level,
+  `AttributeType::FixedFloatI16U16` the `gl41` or `gles30` level,
+  `AttributeType::F10F11F11UnsignedIntReversed` the `gl44` level, and RGB565 textures
+  (`UncompressedFloatFormat::U5U6U5`) the `gl41`, `gles30` or `webgl` level: the versions that
+  made them core. They compiled at every desktop level.
+- `DrawParameters::base_instance` given to a draw of multidraw commands, which give their own
+  base instance, or of captured vertices, which are drawn without one, returns
+  `DrawError::BaseInstanceNotApplicable` instead of being ignored.
+- `ExtensionsList` is `#[non_exhaustive]`, so that new extensions don't break code that builds
+  it, and has fields for the WebGL 2 extensions: the ones that only WebGL has
+  (`webgl_multi_draw`, `webgl_compressed_texture_s3tc`, `ext_disjoint_timer_query_webgl2`, ...),
+  and the OpenGL ES ones that WebGL 2 has too (`gl_ext_float_blend`, `gl_ext_clip_control`,
+  `gl_ext_texture_compression_bptc`, `gl_ovr_multiview2`, ...).
+- In browsers, `Backend` has a `webgl2_context` method, which returns the WebGL 2 context that
+  `create_glow_context` wraps. `WebGlBackend` implements it; other backends for browsers must too.
+- `buffer::CopyError` is `#[non_exhaustive]`, with the variant `IndexBufferMismatch`: WebGL can't
+  copy between an index buffer and another buffer, since its index buffers never hold other
+  data.
+- Creating an object in a lost context returns an error instead of panicking: the new
+  `ContextLost` variants of `BufferCreationError` (now `#[non_exhaustive]`),
+  `TextureCreationError`, `RenderBufferCreationError`, `ProgramCreationError`,
+  `QueryCreationError` (now `#[non_exhaustive]`) and `buffer_texture::TextureCreationError`, and
+  `None` from `TimestampQuery::new`. A draw that loses the context while it creates an object
+  returns the new `DrawError::ContextLost`. Draws, clears and blits on a context known to be
+  lost do nothing, and the objects of a lost context are dropped without OpenGL calls.
+- `WebDisplayCreationError` is `#[non_exhaustive]`, with the variant `ContextNotRestored`.
+- `QueryResultError` is `#[non_exhaustive]`, with the variant `NotAvailable`, and the `get` of the
+  queries takes `&self` instead of consuming the query. WebGL makes the results of queries
+  available in a later task of the browser's event loop and can't wait for them: there, `get`
+  returns `NotAvailable` until `is_ready` returns true, where it returned a wrong value, and the
+  query can be read again later.
+- `SamplerBehavior` has the field `srgb_decode` (`true` by default): code that builds it with
+  every field must add `srgb_decode: true`. A sampler built with `.srgb_decode(false)` reads the
+  stored values of sRGB textures, with `GL_EXT_texture_sRGB_decode`, and draws with it return
+  `SamplerNotSupportedError::SrgbDecode` without the extension.
+- `SrgbFormat` is `#[non_exhaustive]`, with the formats of one and two components `U8`
+  (`GL_SR8_EXT`) and `U8U8` (`GL_SRG8_EXT`), from `GL_EXT_texture_sRGB_R8` and
+  `GL_EXT_texture_sRGB_RG8`: matches on it need a wildcard arm.
+- `BlendingFunction` is `#[non_exhaustive]`, with the variant `Advanced(AdvancedBlending)`: the
+  advanced blend equations of `GL_KHR_blend_equation_advanced` (core in OpenGL ES 3.2), such as
+  multiply, screen or the HSL equations, which `Blend::advanced` gives for the colors and the
+  alpha. Matches on it need a wildcard arm. Draws return the new `DrawError`s
+  `AdvancedBlendingNotSupported`, `AdvancedBlendingMismatch` (the color and the alpha functions
+  differ), `AdvancedBlendingTooManyOutputs` and `AdvancedBlendingNotDeclared` (the fragment
+  shader lacks its `layout(blend_support_*) out;`), and SafeGL separates the draws with
+  `glBlendBarrier` without `GL_KHR_blend_equation_advanced_coherent`.
+- `FrameError` and `SwapBuffersError` are `#[non_exhaustive]`, with the variant `SurfaceLost`:
+  frames can't be drawn on a display whose surface was removed (`Display::remove_surface`), and
+  a frame whose surface is removed before it finishes isn't shown.
+- `UniformType` is `#[non_exhaustive]`, with the variants `SamplerExternalOes`
+  (`samplerExternalOES`) and `SamplerExternal2dY2yExt` (`__samplerExternal2DY2YEXT`), which were
+  `Unknown`.
+
+Additions:
+
+- `PipelineStatisticsQuery` counts one of the 11 statistics of `PipelineStatistic`, such as the
+  invocations of the fragment shader, during the draws of
+  `DrawParameters::pipeline_statistics_queries` and the dispatches of the new
+  `ComputeShader::execute_with_statistics`. `TransformFeedbackOverflowQuery`, of every vertex
+  stream or of one, tells whether transform feedback overflowed during the draws of
+  `DrawParameters::transform_feedback_overflow_query`, and can be the condition of a draw. Both
+  are at the `gl46` level and need OpenGL 4.6, `GL_ARB_pipeline_statistics_query` or
+  `GL_ARB_transform_feedback_overflow_query`.
+- Buffers and their slices can be filled with a value on the GPU (`glClearBufferSubData`,
+  `gl43`): `clear(value)` on `Buffer`, `BufferSlice` and `BufferMutSlice`, whose content is the
+  new `buffer::ClearValue`, writes its bits: integers of 8, 16 and 32 bits, `f32`, and arrays of
+  2 or 4 of them or of 3 of the 32-bit ones. It needs OpenGL 4.3 or `GL_ARB_clear_buffer_object`,
+  or returns `buffer::ClearBufferError::NotSupported`.
+- Multidraws can read their number of commands from a buffer, which a compute shader can write
+  (`glMultiDraw*IndirectCount`, `gl46`): `DrawCommandsNoIndicesBuffer::with_draw_count` and
+  `DrawCommandsIndicesBuffer::with_index_buffer_and_draw_count` take a `BufferSlice<u32>` and a
+  maximum number of commands, and give an `IndicesSource` whose `draw_count` is the new
+  `index::DrawCount`. They need OpenGL 4.6 or `GL_ARB_indirect_parameters`, otherwise the draw
+  returns the new `DrawError::DrawCountNotSupported`. `BufferType::ParameterBuffer` is the target
+  of these buffers.
+- `DrawParameters::base_instance` (`gl42`) draws from a base instance: the per-instance
+  attributes start at this element after the start of their slices, and the shaders read it in
+  `gl_BaseInstance`. It needs OpenGL 4.2 or `GL_ARB_base_instance`, or returns the new
+  `DrawError::BaseInstanceNotSupported`; a draw without per-instance buffers draws one instance.
+- Draws from per-instance slices that don't start at the beginning of their buffers use the
+  start of the slices as base instance where the backend has base instances (OpenGL 4.2,
+  `GL_ARB_base_instance` or, on OpenGL ES, `GL_EXT_base_instance`), like per-vertex slices use a
+  base vertex, instead of binding the buffers at other offsets.
+- With OpenGL 4.3, OpenGL ES 3.1 or `GL_ARB_vertex_attrib_binding`, vertex array objects set the
+  formats of the attributes once and bind their vertex buffers with `glBindVertexBuffer`, so that
+  drawing from other offsets of the same buffers reuses them and only binds the buffers again,
+  instead of building a VAO per offset. `Capabilities` gives `max_vertex_attrib_bindings`,
+  `max_vertex_attrib_relative_offset` and `max_vertex_attrib_stride`; formats beyond these
+  limits, and WebGL, use attribute pointers as before.
+- `UniformValue::DoubleMat2x3` and the other non-square double-precision matrices, from
+  `[[f64; R]; C]` arrays, and 64-bit integer uniform values are bound to their GLSL types.
+- `UniformValue` implements `AsUniformValue`, so a value built in advance, for example from a
+  `Sampler`, can be passed to `uniform!`.
+- A buffer slice that starts at an offset can be bound to a uniform block, a shader storage block
+  or an atomic counter buffer, which used to panic; an offset that isn't aligned as the backend
+  requires returns `DrawError::BufferOffsetNotAligned`. `Capabilities` gives the
+  `uniform_buffer_offset_alignment` and `shader_storage_buffer_offset_alignment`.
+- A basic type or an array matches a uniform block that has it as single member, like slices do.
+- `raw_upload_from_pixel_buffer` uploads to cubemaps and cubemap arrays, whose faces are layers,
+  instead of panicking.
+- `implement_vertex!` works on tuple structs, whose fields are given by index with the name of
+  their attribute: `implement_vertex!(Vertex, 0 => position, 1 => color normalize(true))`
+  (glium#1523).
+- `uniform!` accepts strings as names, for the members of structs and the elements of arrays:
+  `uniform! { "lights[0].color": color }` (glium#941).
+- `PrimitivesGeneratedQuery` works on OpenGL ES 3.2 and with `GL_EXT_geometry_shader` or
+  `GL_OES_geometry_shader`, and `TimeElapsedQuery` with `GL_EXT_disjoint_timer_query`, instead of
+  returning `QueryCreationError::NotSupported` on every version of OpenGL ES.
+- `Display::rebuild(context, surface)` moves a display to another glutin context and surface,
+  for example of another window, keeping its objects, and `Display::gl_context()` gives the glutin
+  context to share them with.
+- `Capabilities::limits` gives the implementation limits of OpenGL 4.6 and OpenGL ES 3.2 that
+  `Capabilities` didn't have, in a `Limits`: those of each shader stage (`StageLimits`: uniform
+  components and blocks, texture image units, inputs, outputs, image uniforms, atomic counters,
+  shader storage blocks) and of all stages together, vertex attributes and varyings, element
+  indices, tessellation, geometry shaders, transform feedback, viewport arrays, clip and cull
+  distances, point and line sizes, samples of each kind of target, texel, gather and
+  interpolation offsets, image units, block sizes, alignments, compute work groups, uniform
+  locations, subroutines, binary formats, debug output, the server wait timeout and the bits of
+  query counters (`QueryCounterBits`). Each limit exists at the levels whose versions have it,
+  like the rest of the API, and is `None` when the driver lacks the version or extension that
+  brings it. `ReleaseBehavior`, the type of `Capabilities::release_behavior`, is exported.
+- `Context::graphics_reset_status()` (`gl45`, `gles32`) tells whether the GPU reset that lost the
+  context was caused by it (`GraphicsResetStatus::Guilty`), by another context (`Innocent`) or by
+  an unknown cause.
+- `SimpleWindowBuilder::with_robustness` requests a context with robust buffer access, lost or not
+  on GPU resets, or without error checking (`Robustness::NoError`), and falls back to a context
+  without robustness. `Capabilities::no_error` and `Context::is_no_error()` (`gl46`) tell whether
+  the context checks errors. The tests run in such contexts with `SAFEGL_ROBUSTNESS=robust`,
+  `lose` or `no_error`.
+- Debug output (`gl43`, `gles32`; OpenGL 4.3, OpenGL ES 3.2 or `GL_KHR_debug` at runtime):
+  `Context::push_debug_group` returns a `DebugGroup` that pops the group when dropped; the
+  `debug::ObjectLabel` trait gives labels to buffers, textures, render buffers, programs, compute
+  shaders, queries and sync fences, and reads them back; `Context::set_debug_messages_enabled`
+  enables or disables the messages that a `DebugMessageFilter` matches;
+  `Context::insert_debug_message` sends a `DebugMessage` from the application or a third party;
+  `DebugCallbackBehavior::Log` keeps the messages in the message log of the context, which
+  `Context::debug_message_log` reads. Lengths and the depth of debug groups are checked against
+  the limits, and errors are `DebugError`s. `Context::is_debug_output_supported` tells whether the
+  context has all of it.
+- `Context::shader_precision_format` (`gl41`, `gles30`, `webgl`) gives the range and the precision
+  of a `PrecisionQualifier` (`lowp`, `mediump` or `highp` floats and integers) in the vertex or
+  fragment shader.
+- Queries write their result or its availability to buffers of `u32`, `i32`, `u64` or `i64`
+  with `to_buffer(target, mode)` (`gl44`), where `QueryBufferMode` is the result, the result if
+  it is available without waiting, or the availability. `debug::TimestampQuery::to_buffer` writes
+  timestamps, and `BufferSlice::get` gives the slice of one element of an array, to write several
+  results to one buffer.
+- `ConditionalRendering::inverted` (`gl45`; OpenGL 4.5 or `GL_ARB_conditional_render_inverted`)
+  draws when the query found no samples, or no overflow, instead.
+- `SyncFence::wait_timeout` waits for a fence with a timeout and tells whether it was signaled,
+  `SyncFence::wait_on_gpu` makes the GPU wait for it (`glWaitSync`), and
+  `Context::gpu_timestamp` (`desktop`) reads the clock of the GPU (`GL_TIMESTAMP`).
+- `PrimitiveRestart::Index` (`desktop`) restarts primitives at any index value
+  (`glPrimitiveRestartIndex`), and `PrimitiveRestart::FixedIndex` works on OpenGL 4.0 to 4.2
+  without `GL_ARB_ES3_compatibility`, with `GL_PRIMITIVE_RESTART` at the largest value of the
+  index type.
+- `DrawParameters::patch_default_levels` (`desktop`) sets the tessellation levels of programs with
+  a tessellation evaluation shader and no tessellation control shader, in a
+  `PatchDefaultLevels`.
+- `PerInstance::with_divisor` makes each element of a per-instance buffer provide the attributes
+  of several consecutive instances (`glVertexAttribDivisor`).
+- BGRA vertex attributes (`desktop`): `vertex::Bgra8` and the `*Bgra` attribute types reach the
+  vertex shader as RGBA `vec4`s, always normalized.
+- `vertex::ConstantAttribute` gives an attribute the same value for every vertex
+  (`glVertexAttrib*`), among the vertex sources of a draw: floats, signed and unsigned integers,
+  and doubles at the `gl41` level, as an `AttributeValue`. Its type is checked against the
+  attribute, `restore_state` sets the values again, and a constant for an attribute that a buffer
+  provides too is a `DrawError::AttributeProvidedTwice`.
+- Indirect draws of one command (`any(desktop, gles31)`): `command(index, primitives)` and
+  `command_with_index_buffer(index, index_buffer)` on the draw command buffers draw one of their
+  commands with `glDrawArraysIndirect` or `glDrawElementsIndirect`, on OpenGL 4.0 and OpenGL ES
+  3.1, and a buffer of a single command draws without multidraw. Commands can be inside other
+  values: `implement_draw_command!` implements `index::DrawCommandLayout` for a struct with a
+  command field, and `from_buffer` makes a buffer of such structs a buffer of draw commands, read
+  with the size of the struct as stride.
+- Several ranges of vertices or indices drawn with one call (`desktop`): `index::NoIndicesRanges`
+  (`glMultiDrawArrays`), and `IndexBuffer::ranges` and `ranges_with_base_vertices`
+  (`glMultiDrawElementsBaseVertex`). The ranges are checked against the vertices and the indices.
+- `PrimitivesGeneratedQuery::with_stream` and `TransformFeedbackPrimitivesWrittenQuery::with_stream`
+  (`desktop`) count the primitives of a vertex stream of geometry shaders, and a draw can count
+  several streams at once. A compute dispatch with statistics leaves these queries active.
+- Transform feedback objects (`vertex::TransformFeedback`) capture into all the buffers of a
+  program: separate buffers, the buffers that `gl_NextBuffer` separates, and the vertex streams of
+  geometry shaders. Several objects capture in turn, each pausing and resuming where it was, and
+  a capture survives draws and dispatches without it. `finish` returns the `CapturedVertices`,
+  which draw again without reading their number back (`desktop`, `glDrawTransformFeedback*`,
+  instanced at OpenGL 4.2 or with `GL_ARB_transform_feedback_instanced`): `indices(primitives)`
+  for stream 0 and `stream_indices(stream, primitives)` for the others. Transform feedback
+  objects are created again after `Display::rebuild`, which loses the captures.
+- Programs that place their captured varyings with the `xfb_buffer`, `xfb_offset` and `xfb_stride`
+  qualifiers (OpenGL 4.4 or `GL_ARB_enhanced_layouts`) reflect their transform feedback buffers,
+  offsets and strides, read from the program interface.
+- `DrawParameters::front_face` chooses the winding of the triangles that face the camera
+  (`glFrontFace`, `FrontFace::CounterClockwise` or `Clockwise`), which `gl_FrontFacing` reads.
+  `backface_culling` and the two-sided stencil settings keep naming the triangles by their
+  winding.
+- `MultisampleState::sample_coverage` covers a fraction of the samples of each fragment, or the
+  other samples when inverted (`glSampleCoverage`, `SampleCoverage { value, invert }`), and
+  `MultisampleState::alpha_to_one` writes an alpha of 1 into the samples (`desktop`,
+  `GL_SAMPLE_ALPHA_TO_ONE`; drawing with it into an OpenGL ES context returns
+  `DrawError::AlphaToOneNotSupported`).
+- `DrawParameters::logic_op` replaces the colors written into normalized and integer color buffers
+  with a bitwise operation between them and the colors already there (`desktop`, `glLogicOp`,
+  `LogicOp`). Since OpenGL disables blending on those buffers, a logic operation with blending
+  returns `DrawError::LogicOpWithBlending`, and one drawn into an OpenGL ES context
+  `DrawError::LogicOpNotSupported`.
+- `DrawParameters::point_coord_origin` chooses the corner of points where `gl_PointCoord` is
+  `(0, 0)` (`desktop`, `GL_POINT_SPRITE_COORD_ORIGIN`, `PointCoordOrigin`; `LowerLeft` returns
+  `DrawError::PointCoordOriginNotSupported` in an OpenGL ES context), and
+  `DrawParameters::point_fade_threshold` the size under which multisampled points fade
+  (`GL_POINT_FADE_THRESHOLD_SIZE`).
+- Border colors of integers, for integer and stencil textures (`Sampler::border_color_int` and
+  `border_color_uint`, `glSamplerParameterIiv` and `glSamplerParameterIuiv`;
+  `any(desktop, gles32)`), and `BorderColor::value` with `uniforms::BorderColorValue`. A border
+  color of another kind than its texture returns `DrawError::BorderColorMismatch`.
+- `ComputeShader::work_group_size` returns the size of the local work groups of the compute
+  shader (`GL_COMPUTE_WORK_GROUP_SIZE`).
+- `DefaultFramebuffer::new` returns a framebuffer that draws into, clears and is blitted from
+  one of the color buffers of the default framebuffer, back or front, left or right
+  (`glDrawBuffer` and `glReadBuffer`; `DefaultFramebufferAttachmentMissingError` if the buffer
+  doesn't exist), and `Surface::blit_from_default_framebuffer` copies from it. The attachment
+  of a `DefaultFramebuffer` was ignored, drawing into the back buffer.
+- `Context::format_info` tells what the implementation supports for an internal format and a
+  kind of texture or render buffer: whether it is supported, its largest dimensions, whether it
+  is renderable, blendable, filterable and usable by image units and texture views, its mipmaps
+  and its numbers of samples (`gl43`, `glGetInternalformativ`, `FormatTarget`, `FormatInfo`,
+  `FormatSupport`; OpenGL 4.3 or `GL_ARB_internalformat_query2` at runtime). The answers are
+  cached.
+- Every texture type has a `view` constructor that builds a texture sharing the storage of
+  another one, with another kind, format of the same size, range of levels or range of layers
+  (`gl43`, `glTextureView`; OpenGL 4.3 or `GL_ARB_texture_view` at runtime), such as a layer of
+  an array texture as a two-dimensional texture, six layers as a cube map, an RGBA8 texture as
+  32-bit unsigned integers or as sRGB, or a range of mipmap levels. The target and format
+  compatibility of OpenGL, the ranges and the immutable storage of the source are checked
+  (`texture::TextureViewError`), and the memory barriers of shader writes through a view also
+  cover its source.
+- `TextureAnyMipmap::invalidate` and `invalidate_region` discard the content of a mipmap level
+  or of a box of it, a hint like framebuffer invalidation (`gl43`, `glInvalidateTexImage`,
+  `glInvalidateTexSubImage`, `texture::RegionOutOfBoundsError`).
+- Multisample textures can place their samples differently in each texel
+  (`empty_with_sample_locations` with `fixed_sample_locations: false`,
+  `GL_TEXTURE_FIXED_SAMPLE_LOCATIONS`), and `TextureAny::has_fixed_sample_locations` tells how
+  they were created.
+- Textures have a swizzle, which chooses the component or the constant that sampling returns in
+  each channel (`TextureAny::set_swizzle`, `texture::Swizzle`; `any(desktop, gles30)`), a mipmap
+  range, which limits the levels that sampling and mipmap generation use
+  (`TextureAny::set_mipmap_range`, `GL_TEXTURE_BASE_LEVEL` and `GL_TEXTURE_MAX_LEVEL`, every
+  level), and depth-stencil textures can be sampled for their stencil index
+  (`TextureAny::set_depth_stencil_mode`, `texture::DepthStencilTextureMode`; `any(gl43, gles31)`,
+  OpenGL 4.3, OpenGL ES 3.1 or `GL_ARB_stencil_texturing` at runtime) through `usampler*`
+  uniforms.
+- `DrawParameters::viewports` gives a draw several viewports, each with its depth range and
+  scissor box, among which geometry shaders choose with `gl_ViewportIndex` (`gl41`,
+  `glViewportArrayv`, `glDepthRangeArrayv`, `glScissorArrayv`, `ViewportState`; OpenGL 4.1 or
+  `GL_ARB_viewport_array` at runtime). Viewports keep fractions of pixels.
+- `framebuffer::LayeredFrameBuffer` attaches whole texture levels with their layers (array
+  textures, cube maps, cube map arrays and 3D textures), into which geometry shaders send each
+  primitive with `gl_Layer`, such as the six faces of a shadow cube map in one draw
+  (`any(desktop, gles32)`, `glFramebufferTexture`; OpenGL ES 3.2 or `GL_EXT_geometry_shader` at
+  runtime). It has one color attachment, several named outputs (`with_outputs`), depth and
+  stencil attachments (`LayeredDepthStencil`) or only a depth attachment, and the layers of its
+  attachment that has the fewest (`layers`). Clears clear every layer and blits read layer 0
+  (`Surface::blit_from_layered_framebuffer`). The mipmaps of the textures with layers and the
+  textures themselves implement `ToLayeredColorAttachment` and its depth and stencil variants.
+  `ValidationError` has the `LayeredFramebuffersNotSupported` and `LayerTargetsMismatch`
+  variants: the color attachments must be textures of the same kind.
+- `sample_positions` on `SimpleFrameBuffer`, `MultiOutputFrameBuffer`, `DefaultFramebuffer`,
+  `ExternalFramebuffer` and `Frame` returns where the GPU places the samples inside the pixels
+  (`glGetMultisamplefv(GL_SAMPLE_POSITION)`, `any(desktop, gles31)`), or nothing if the
+  framebuffer isn't multisampled.
+- `Limits::max_cull_distances` and `max_combined_clip_and_cull_distances` exist at the OpenGL ES
+  levels too, `Some` with `GL_EXT_clip_cull_distance`, under which shaders write
+  `gl_CullDistance`.
+- `Program::get_frag_data_index` returns the index of a fragment output, 1 for the second color
+  output of dual-source blending (`glGetFragDataIndex`), and `Limits::max_dual_source_draw_buffers`
+  exists at every level, `Some` on OpenGL ES with `GL_EXT_blend_func_extended`.
+- Uniform arrays take slices, arrays and vectors of values (`uniforms::UniformArray`,
+  `UniformValue::Array`): `uniform! { weights: &[0.25f32, 0.5, 0.25], textures: &[&a, &b] }`.
+  Element `i` is given to `name[i]`, so the elements can be samplers, images, blocks of an array
+  of blocks or arrays themselves, for arrays of arrays. `Keep` keeps every element of an array.
+- Attributes that share a location with `layout(component = N)` (OpenGL 4.4 or
+  `GL_ARB_enhanced_layouts`) are given together: by members of the same vertex placed like the
+  components that they read, by one member with the location of the attributes, or by constant
+  attributes of the same kind. Members that can't feed them return
+  `DrawError::AttributeComponentsMismatch`.
+- `program::LinkLocations` gives locations to attributes (`glBindAttribLocation`) and locations
+  and indices to fragment outputs (`glBindFragDataLocationIndexed`, with
+  `GL_EXT_blend_func_extended` on OpenGL ES) before linking. The outputs without a location take
+  the free ones in their declaration order, on OpenGL ES too once some are given.
+- SPIR-V modules are read by SafeGL, which checks them, their entry point for the stage of the
+  shader and the values of their specialization constants before OpenGL sees them
+  (`SpirvEntryPoint::specialized`, `program::SpecializationConstant`). Since drivers can leave
+  out the names of the modules, the resources of SPIR-V programs are reflected from the program
+  interface queries with the names and block layouts of the modules, and also named after their
+  locations and bindings: `location=N` for uniforms, attributes and fragment outputs, and
+  `binding=N` for blocks and atomic counters. Stripped modules work, with the members of their
+  blocks named after their indices. `ProgramCreationInput` converts from `SpirvProgram`.
+- `Capabilities::spirv_extensions` lists the SPIR-V extensions that modules can use
+  (`GL_SPIR_V_EXTENSIONS`).
+- `program::SeparableProgram` links the shaders of one or several stages to be used in program
+  pipelines (`GL_PROGRAM_SEPARABLE`), from GLSL (`SeparableSource`, `from_source`) or SPIR-V
+  (`from_spirv`), and `program::ProgramPipeline` combines them (`glUseProgramStages`), validated
+  when it is built (`ProgramPipelineCreationError`). Pipelines are drawn with like programs: the
+  uniforms of the draw are given to every program, which share the units of textures, buffers
+  and images, their subroutine uniforms are set once the pipeline is bound, transform feedback
+  captures the last stage before rasterization, and the fragment program gives the outputs.
+- `Capabilities::robust_buffer_access` tells whether the out-of-bounds buffer accesses of a robust
+  context are defined (OpenGL 4.3, OpenGL ES 3.2 or `GL_*_robust_buffer_access_behavior`).
+- `Content::alignment` gives the alignment that pointers to a buffer content need.
+- Debug builds read `SAFEGL_DISABLE_EXTENSIONS`, a list of extension names that the context
+  treats as missing, so that tests run the paths of drivers without them.
+- `TextureAnyMipmap::read_volume` reads the level of any texture that isn't multisampled at every
+  desktop level (`glGetTexImage`), where it needed OpenGL 4.5: depth, stencil, depth-stencil,
+  integer, compressed (decompressed) and non-renderable formats included, the faces of cube maps
+  one by one. Signed integer 2D textures get `read_as` and `read_to_pixel_buffer_as`.
+- `TextureAnyMipmap::write_box_from` writes a box of a larger client image to a level without
+  copying it out first (row length, image height and skips of the pixel store), at every level;
+  `write_compressed_box_from` does it with compressed blocks (OpenGL 4.2 or
+  `GL_ARB_compressed_texture_pixel_storage`, `UploadError::NotSupported` otherwise), and
+  `read_box_into` reads a box into a box of a larger client image (OpenGL 4.5).
+- The book chapter [WebGL 2](book/webgl-2.md) tells how to create and configure a `WebDisplay`
+  and survive the loss of its context, every rule that WebGL 2 adds to OpenGL ES 3.0 with the
+  SafeGL error that reports it, every extension of WebGL 2 with its SafeGL API and the error
+  without it, and what the tests in Firefox don't verify. The level table of the README has a
+  WebGL column for the functionalities that WebGL 2 has through extensions.
+- The book chapter [OpenGL 4.0 to 4.5 drivers](book/opengl-4.0-4.5.md) tells, for every
+  extension that OpenGL 4.1 to 4.6 made core, the SafeGL API, its levels, what SafeGL checks at
+  runtime and does without it, and the tests that cover it.
+- `Context::format_info` gives every answer of `GL_ARB_internalformat_query2`: the preferred
+  format, the components (`FormatComponents`, `ComponentType`), the largest number of texels,
+  layered framebuffers, the client formats that read, upload and download a format best, manual
+  mipmap generation, the color encoding (`ColorEncoding`), sRGB reads and writes, sampling in
+  each stage (`StageSupport`), shadow and gather sampling, image units (`ImageFormatClass`,
+  `ImageCompatibility`), sampling while depth and stencil are tested or written
+  (`SimultaneousUse`), compressed blocks, buffer and texture clears, and texture views
+  (`ViewClass`).
+- Compressed formats: `CompressedFormat::Astc` and `CompressedSrgbFormat::Astc` with the 14
+  block sizes of `AstcBlockSize` (`GL_KHR_texture_compression_astc_ldr`,
+  `WEBGL_compressed_texture_astc`), `CompressedFormat::Etc1Rgb8`
+  (`GL_OES_compressed_ETC1_RGB8_texture`, `WEBGL_compressed_texture_etc1`) and the four PVRTC
+  formats (`GL_IMG_texture_compression_pvrtc`, `WEBGL_compressed_texture_pvrtc`). ETC1 and PVRTC
+  textures are written whole, and PVRTC textures have power-of-two sizes. `block_size` gives the
+  size of the blocks of each compressed format, which the regions of compressed textures are
+  aligned to.
+- The ETC2 and EAC formats are at the `webgl` level too, with `WEBGL_compressed_texture_etc`, and
+  OpenGL ES and WebGL have the S3TC (`WEBGL_compressed_texture_s3tc` and its sRGB variant), RGTC
+  and BPTC (`GL_EXT_texture_compression_rgtc`, `GL_EXT_texture_compression_bptc`) formats. In
+  browsers, textures of these formats need a level 0 of whole blocks (a width and a height that
+  are multiples of 4), or their creation returns `DimensionsNotSupported`.
+- OpenGL ES and WebGL render to the signed normalized formats with `GL_EXT_render_snorm`, read
+  them as bytes or shorts, and read the 16-bit normalized formats as shorts. WebGL renders to
+  `F9F9F9` with `WEBGL_render_shared_exponent`, read as floats.
+- The `webgl` level has the draw states and draws that WebGL 2 has through extensions, with the
+  checks of their support:
+  - `DrawParameters::clip_control_origin` and `clip_control_depth` (`EXT_clip_control`, and
+    `GL_EXT_clip_control` on OpenGL ES at the `gl45` level), `polygon_offset_clamp`
+    (`EXT_polygon_offset_clamp`), `provoking_vertex` (`WEBGL_provoking_vertex`),
+    `polygon_mode` (`Line` and `Fill`, `WEBGL_polygon_mode`, which offsets lines too),
+    `clip_planes_bitmask` (`WEBGL_clip_cull_distance`) and `Depth::clamp`
+    (`DepthClamp::Clamp`, `EXT_depth_clamp`, and `GL_EXT_depth_clamp` on OpenGL ES);
+  - `DrawParameters::outputs` (`OES_draw_buffers_indexed`) and dual-source blending
+    (`WEBGL_blend_func_extended`, whose second output is declared with `index = 1`);
+  - `DrawParameters::base_instance` and base vertices
+    (`WEBGL_draw_instanced_base_vertex_base_instance`), and the draws of ranges
+    (`index::NoIndicesRanges`, `IndexBuffer::ranges`), which use `WEBGL_multi_draw` and are
+    otherwise drawn one by one;
+  - `SamplerWrapFunction::MirrorClamp` (`EXT_texture_mirror_clamp_to_edge`) and the stencil
+    mode of depth-stencil textures (`WEBGL_stencil_texturing`);
+  - `TimeElapsedQuery`, `debug::TimestampQuery` and `Context::gpu_timestamp`
+    (`EXT_disjoint_timer_query_webgl2`). Timer queries return the new
+    `QueryResultError::Disjoint` when the GPU changed its frequency or was reset during them,
+    on OpenGL ES and WebGL, and `TimestampQuery::get` takes `&self`.
+- `Program::new_pending` starts building a program and returns a `PendingProgram` before its
+  shaders are compiled and linked, which drivers with `GL_KHR_parallel_shader_compile` or
+  `GL_ARB_parallel_shader_compile` and browsers with `KHR_parallel_shader_compile` do in the
+  background: `PendingProgram::is_ready` tells when `finish` returns without waiting.
+  `Context::set_shader_compiler_threads` sets the threads of the driver. A program whose link
+  fails is deleted instead of leaking.
+- Multiview framebuffers (`LayeredFrameBuffer::multiview` and `multiview_with_outputs`, with
+  `GL_OVR_multiview2` or `OVR_multiview2` at every level) render each draw to two views or more,
+  layers of 2D array textures, with `gl_ViewID_OVR`. A program that doesn't declare the views of
+  the framebuffer with `layout(num_views = N) in;`, or that declares views for another
+  framebuffer, returns `DrawError::ViewsMismatch`, and the
+  draws to several views can't capture transform feedback nor be timed
+  (`DrawError::MultiviewRestricted`) nor be blitted (`BlitError::Multiview`). The layered
+  framebuffer types are at every level for it; layered rendering keeps its levels.
+- In browsers, `Texture2d` and `SrgbTexture2d` are built from the images of the browser
+  (`from_web_image`) and written from them (`write_web_image`, also on the levels of
+  `TextureAnyMipmap`): image, canvas and video elements, image bitmaps, image data and offscreen
+  canvases, through the `WebImageSource` trait. `WebImageOptions` sets the flip, the
+  premultiplication and the color conversion of the image, which don't outlive the write, and
+  `restore_state` resets them. An image the browser refuses (another origin without CORS, not
+  loaded) is `UploadError::ImageRefused`, with the message of the browser.
+- `WebDisplay::builder(canvas)` creates the WebGL 2 context with its attributes: alpha,
+  antialiasing, depth, stencil, premultiplied alpha, preserved drawing buffer, power preference
+  (`PowerPreference`), failure on a major performance caveat, and desynchronized presentation.
+  `WebDisplay::resize_to_display` sizes the drawing buffer for the device pixels of the screen
+  (HiDPI).
+- The WebGL context survives its loss: the backend asks the browser to restore it, and once
+  `WebDisplay::is_context_restored` returns true, `WebDisplay::restore` returns a display that
+  draws with the restored context. Its objects must be created again; the objects of the lost
+  context belong to the old display.
+- On WebGL, which has no debug output, the debug callback gets the errors of `glGetError` after
+  each operation, as messages of high severity from the API, and the messages of the default
+  callbacks go to the browser's console, where the standard error went nowhere.
+- In browsers, the extensions of WebGL 2, named without the `GL_` prefix, set the fields of
+  `ExtensionsList`, so SafeGL uses the float render targets, anisotropic filtering, norm16
+  textures and the others that the browser has. SafeGL enables each WebGL 2 extension that it
+  uses (`getExtension`), so their constants and their GLSL `#extension` work.
+- In browsers, `FormatInfos::multisamples` lists the sample counts of the formats of render
+  buffers, so that render buffers with more samples than their format has return
+  `RenderBufferCreationError::SamplesNotSupported`, and `Capabilities::renderer` and `vendor`
+  are the real ones when the browser gives them (`WEBGL_debug_renderer_info`).
+- OpenGL ES levels below 3.2 get what OpenGL ES extensions give them:
+  - `copy_image` and `copy_to` at every OpenGL ES level, with `GL_EXT_copy_image` or
+    `GL_OES_copy_image` below 3.2. OpenGL ES 3.0 can't query the formats of texture levels, so
+    the copy classes come from the format that SafeGL created the texture with.
+  - `DrawParameters::outputs` and `OutputState` at every level, with
+    `GL_EXT_draw_buffers_indexed` or `GL_OES_draw_buffers_indexed` below OpenGL ES 3.2, and
+    `DrawError::PerOutputStateNotSupported` without them.
+  - Base vertices on OpenGL ES 3.0 and 3.1 with `GL_EXT_draw_elements_base_vertex`, next to
+    `GL_OES_draw_elements_base_vertex`.
+  - `NoIndicesRanges`, `IndexBuffer::ranges` and `ranges_with_base_vertices` at every level:
+    OpenGL ES draws them with `GL_EXT_multi_draw_arrays`, or one by one.
+  - Texture views at the `gles31` level, with `GL_OES_texture_view` or `GL_EXT_texture_view`.
+  - `DrawParameters::viewports`, `ViewportState` and the viewport limits at the `gles32` level,
+    with `GL_OES_viewport_array`.
+  - Object labels, debug groups and inserted messages at every OpenGL ES level. Without
+    `GL_KHR_debug`, objects other than sync fences get labels with `GL_EXT_debug_label`, and
+    debug groups and inserted messages are the markers of `GL_EXT_debug_marker`.
+- Regions of ETC1 textures are written after their level is given, with
+  `GL_EXT_compressed_ETC1_RGB8_sub_texture`.
+- `TextureAny::set_srgb_override` samples a texture as the sRGB variant of its format
+  (`GL_EXT_texture_format_sRGB_override`), and returns `SrgbOverrideError` without the extension
+  or for formats without an sRGB variant.
+- `CompressedTexture3d` takes ASTC data: slices of two-dimensional blocks with
+  `GL_KHR_texture_compression_astc_sliced_3d` or `_hdr`, and the three-dimensional blocks of the
+  new `CompressedFormat::Astc3d` and `CompressedSrgbFormat::Astc3d` (`AstcBlockSize3d`) with
+  `GL_OES_texture_compression_astc`, plus BPTC on desktop OpenGL. The other compressed formats
+  return `FormatNotSupported` for 3D textures instead of raising a GL error.
+- `TextureAny::set_astc_decode_precision` chooses the precision of the texels of ASTC textures
+  (`AstcDecodePrecision`), with `GL_EXT_texture_compression_astc_decode_mode` and its `rgb9e5`
+  variant, and returns `AstcDecodePrecisionError::NotSupported` without them.
+- `CompressedFormat` has the ATC formats of older Adreno GPUs (`GL_AMD_compressed_ATC_texture`)
+  and the second version of PVRTC (`GL_IMG_texture_compression_pvrtc2`), and
+  `CompressedSrgbFormat` the sRGB PVRTC formats of both versions (`GL_EXT_pvrtc_sRGB`).
+- `ExtensionsList` has the GLSL extensions of OpenGL ES: `GL_EXT_gpu_shader5` and
+  `GL_OES_gpu_shader5`, `GL_EXT_shader_io_blocks` and `GL_OES_shader_io_blocks`,
+  `GL_OES_shader_image_atomic`, `GL_EXT_shader_non_constant_global_initializers`,
+  `GL_NV_shader_noperspective_interpolation`, `GL_EXT_geometry_point_size`,
+  `GL_EXT_tessellation_point_size`, `GL_EXT_shader_group_vote`, `GL_EXT_shader_integer_mix` and
+  `GL_EXT_texture_shadow_lod`.
+- Fragment shaders read the framebuffer with `GL_EXT_shader_framebuffer_fetch`,
+  `GL_ARM_shader_framebuffer_fetch` and `GL_ARM_shader_framebuffer_fetch_depth_stencil`, which
+  `ExtensionsList` has, and with `layout(noncoherent)` of
+  `GL_EXT_shader_framebuffer_fetch_non_coherent`, for which SafeGL separates the draws with
+  `glFramebufferFetchBarrierEXT`.
+- Framebuffers render to textures with samples that the GPU resolves when it writes them, which
+  tile-based GPUs keep in the memory of the chip (`GL_EXT_multisampled_render_to_texture` and
+  `GL_EXT_multisampled_render_to_texture2`): `TextureAnyImage::multisampled` gives an image the
+  samples to render with, and `new_multisample_resolved` builds the render buffers that go with
+  it. Framebuffers return the new `ValidationError`s `MultisampledRenderToTextureNotSupported`,
+  `MultisampledRenderToTextureTarget` and `SamplesNotSupported`, and render buffers
+  `RenderBufferCreationError::ResolvedMultisampleNotSupported`.
+- `framebuffer::PixelLocalStorage` enables pixel local storage on a surface
+  (`GL_EXT_shader_pixel_local_storage`, and `GL_EXT_shader_pixel_local_storage2` for its size
+  and `clear`), for the fragment shaders that keep values for each pixel from a draw to the next,
+  which draw only there (`DrawError::PixelLocalStorageNotEnabled`).
+  `framebuffer::TiledRendering` limits the rendering of a surface to a tile
+  (`GL_QCOM_tiled_rendering`), preserving the buffers of `TilePreserve`. Both are suspended
+  while SafeGL binds another framebuffer for drawing, and return `TilePassError`.
+- Displays without window system (`backend::glutin::headless`, with the new default feature
+  `egl`): the EGL display of a device (`EGL_EXT_platform_device`), a GPU or the software renderer
+  of Mesa, draws its frames to a pbuffer of a fixed size, for servers, CI and boards without X11
+  or Wayland. `Display` takes surfaces that aren't windows (`Display::from_pbuffer`), and the
+  `headless` example uses it. The tests run on such displays with `SAFEGL_TEST_DISPLAY=headless`
+  at build time, on the EGL device of `SAFEGL_EGL_DEVICE` (`software` for Mesa's).
+- `Display::remove_surface` and `Display::set_surface` keep the context and the objects of SafeGL
+  while the window is destroyed, as Android does when the application is paused: the context
+  stays current without surface (`EGL_KHR_surfaceless_context`). The `android` example uses
+  them, and the `kiosk` example draws fullscreen with DRM/KMS page flips on a GBM surface,
+  without window system.
+- `texture::ExternalTexture` is the texture of an EGL image (`GL_OES_EGL_image_external`): camera
+  frames, decoded video and the images of other processes, which `samplerExternalOES` uniforms
+  sample in RGB, YUV included. Its samplers don't use mipmaps and clamp to the edges, unless the
+  backend has `GL_EXT_EGL_image_external_wrap_modes` (`DrawError::ExternalTextureSampler`), and
+  it is a color attachment written in YUV with `GL_EXT_YUV_target`.
+- `backend::glutin::egl` imports dma-bufs as EGL images (`EGL_EXT_image_dma_buf_import`, with
+  modifiers and YUV color spaces), makes images of textures and exports them as dma-bufs
+  (`EGL_KHR_gl_texture_2D_image`, `EGL_MESA_image_dma_buf_export`), makes 2D textures whose
+  storage is an image (`GL_EXT_EGL_image_storage`), and creates, exports and imports EGL fences
+  (`EGL_KHR_fence_sync`, `EGL_KHR_wait_sync`, `EGL_ANDROID_native_fence_sync`).
+- `interop::MemoryObject` and `interop::Semaphore` share memory and semaphores with Vulkan and
+  other APIs through file descriptors (`GL_EXT_memory_object_fd`, `GL_EXT_semaphore_fd`):
+  buffers and 2D textures in imported memory, and semaphores that OpenGL waits for or signals.
+  `interop::device_uuids` gives the UUIDs of the matching Vulkan device.
+- `Context::graphics_reset_status` and `GraphicsResetStatus` compile at every level: OpenGL ES
+  below 3.2 tells resets with `GL_EXT_robustness` or `GL_KHR_robustness`, and browsers through the
+  loss of their context.
+- Debug builds lower the limits that SafeGL checks to the minimums of OpenGL ES 3.0, 3.1 or 3.2
+  with `SAFEGL_CLAMP_LIMITS=es30`, `es31` or `es32`, so that tests run as on the devices that have
+  no more.
+
+Fixes:
+
+- On OpenGL ES and WebGL, the uploads of data whose format the internal format of the texture
+  doesn't take, like RGBA bytes into `U8` or `SrgbFormat::U8`, floats into `U8U8U8U8`, or RGB
+  into RGBA, raised `GL_INVALID_OPERATION`: SafeGL converts the data on the CPU the way desktop
+  OpenGL does, when creating textures and writing them, and returns `FormatNotSupported` for
+  the uploads that no exact conversion gives (floats into integer textures, and the uploads from
+  pixel buffers, whose data stays on the GPU).
+- `TextureHandle::new` makes the handle of the texture with the sampler given
+  (`glGetTextureSamplerHandleARB`), resident as long as the `ResidentTexture`, where it ignored
+  the sampler, and a `TextureHandle` can be the value of a `sampler*` uniform declared with
+  `layout(bindless_sampler)` (`UniformValue::TextureHandle`, checked against the type of the
+  texture and its depth comparison), where it reached `unimplemented!()`. Integer textures are
+  sampled through handles without filtering, and rectangle textures without repetition.
+- Programs are linked with `GL_PROGRAM_BINARY_RETRIEVABLE_HINT` where program binaries exist,
+  without which some drivers return no binary from `Program::get_binary`.
+- Pixels are read with the robust `glReadnPixels` and compressed images with
+  `glGetnCompressedTexImage` where they exist (OpenGL 4.5, OpenGL ES 3.2 and the robustness
+  extensions), which never write past the end of the destination.
+- Stencil and depth-stencil textures have the `write` methods of the other textures, and
+  stencil textures are given stencil indices (`GL_STENCIL_INDEX`), where creating one with data
+  made an OpenGL error. Depth-stencil textures are given `u32`s that pack a 24-bit depth above
+  an 8-bit stencil index. Uploading data of another client format to a depth, stencil or
+  depth-stencil texture returns `UploadError::FormatNotSupported` or
+  `TextureCreationError::FormatNotSupported` instead of panicking or reaching `unimplemented!()`.
+- Binding a texture to an image unit returns `ImageUnitError::FormatClassMismatch` when the
+  texture is only compatible with the image formats of its class
+  (`GL_IMAGE_FORMAT_COMPATIBILITY_BY_CLASS`) and the format has the same size but another
+  class, such as `RGBA8` for an `R11F_G11F_B10F` texture, whose image accesses were undefined.
+- Stencil and depth-stencil textures can be used as texture uniforms and sampled, by `usampler*`
+  uniforms for stencil textures and by `sampler*` and `sampler*Shadow` uniforms for the depth
+  of depth-stencil textures, always with the nearest filters for stencil indices. They had no
+  uniform value and no `sampled()`.
+- A face of a cube map array can be attached to framebuffers (and read) without direct state
+  access, on OpenGL ES and below OpenGL 4.5, instead of panicking.
+- The color of the fragment output at location n is attached at `GL_COLOR_ATTACHMENTn`. A
+  `MultiOutputFrameBuffer` whose outputs weren't listed in the order of their locations made
+  `glDrawBuffers` fail on OpenGL ES, which only accepts `GL_COLOR_ATTACHMENTn` or `GL_NONE` as the
+  n-th draw buffer, and drew nothing.
+- Dual-source blending (the `*SourceOne*` factors of `LinearBlendingFactor`) returns
+  `DrawError::DualSourceBlendingNotSupported` on OpenGL ES without `GL_EXT_blend_func_extended`
+  and on WebGL, and `DrawError::DualSourceBlendingTooManyDrawBuffers` when the framebuffer has
+  more draw buffers than `Limits::max_dual_source_draw_buffers`, instead of OpenGL errors.
+- The columns of a matrix attribute whose components aren't 32-bit floats, such as
+  `AttributeType::F16x4x4` fed to a `mat4`, are read at the offsets of their components instead of
+  4 bytes per component.
+- On OpenGL ES, `clip_planes_bitmask` enables clip distances with `GL_EXT_clip_cull_distance`,
+  and enabling a plane without it returns `DrawError::ClipPlaneIndexOutOfBounds` instead of being
+  ignored.
+- `SamplerWrapFunction::MirrorClamp` falls back to `Clamp` on desktop OpenGL below 4.4 without
+  `GL_ARB_texture_mirror_clamp_to_edge`, instead of raising `GL_INVALID_ENUM`.
+- Buffer slices are bound with their own range to uniform blocks, shader storage blocks, atomic
+  counter buffers and transform feedback, instead of the whole buffer.
+- Programs using cube map array images, `samplerCubeArrayShadow`, `usampler1DArray`, 64-bit
+  integers, double-precision matrix inputs or half-float inputs no longer panic at creation.
+- Creating a `Texture2dMultisampleArray` no longer raises `GL_INVALID_ENUM`.
+- A transform feedback session can be used by several draws in a row, which append their
+  vertices, instead of panicking on the second one; transform feedback ends before the program
+  changes and before compute dispatches, where it raised `GL_INVALID_OPERATION`.
+- Indexed draws bind every vertex buffer even when they don't have the same length.
+- Running out of texture units returns `DrawError::InsufficientTextureUnits` instead of panicking.
+- Double-precision uniforms work on OpenGL 4.0 and above without `GL_ARB_gpu_shader_fp64` in the
+  extensions list, instead of panicking.
+- Empty framebuffers with a width, height, number of layers or number of samples of 0 return
+  `ValidationError::EmptyFramebufferUnsupportedDimensions` instead of panicking.
+- `BufferTexture::from_buffer` returns `TextureCreationError::NotSupported` without buffer
+  textures instead of panicking.
+- Conditional rendering with a query that was never used draws nothing, since the query counted
+  no samples, instead of raising `GL_INVALID_OPERATION`.
+- Drawing with the same query as `samples_passed_query` and as the condition returns
+  `DrawError::WrongQueryOperation` instead of raising an OpenGL error.
+- `to_buffer_u32` on a query that was never used writes 0, the result `get()` returns, instead of
+  panicking.
+- A `TimestampQuery` that is dropped without being read deletes its query object instead of
+  leaking it.
+- The documentation of `PrimitivesGeneratedQuery` says that it counts the primitives of the last
+  vertex processing stage, without a geometry shader too.
+- `slice(start..end)` on buffers returns `None` when `start > end`, instead of a slice whose size
+  overflows.
+- Reading a buffer into a `Vec` no longer exposes uninitialized memory to the closure of
+  `Content::read`, and `Content::to_void_ptr` no longer panics on an empty slice.
+- SafeGL can be used from the closure of `exec_in_context`, which no longer holds the context
+  while it runs, and SafeGL's vertex array object is unbound before it so that the closure can't
+  change it (glium#615). Validating a framebuffer no longer borrows the context a second time.
+  Calling SafeGL while it is issuing commands, for example from a debug callback, panics with a
+  message instead of `BorrowMutError`.
+- The debug callback is called with a shared reference to the context instead of a mutable one
+  made from a shared pointer, which was undefined behavior. A panic of the callback, which
+  aborted the process since it can't unwind through OpenGL, is resumed when the command that
+  triggered the message returns, and a callback that triggers messages itself isn't called again
+  for them.
+- Querying the depth and stencil bits of a render buffer no longer leaves SafeGL's cache of the
+  bound render buffer out of date.
+- On desktop OpenGL, the fragment outputs that have no `layout(location = N)` get locations in
+  their declaration order, so that the first one is written to targets with a single color buffer
+  on every driver instead of one chosen by the linker (glium#285).
+- Reading a texture on OpenGL ES in another pixel format than the one it guarantees for the kind
+  of texture, like the `(u8, u8, u8, u8)` of `read()` for a floating-point texture, converts the
+  pixels on the CPU instead of failing (glium#1502).
+- Compressed data whose width or height isn't a multiple of 4 is sized by whole 4x4 blocks
+  instead of panicking (glium#410), and compressed data for one-dimensional or three-dimensional
+  textures returns `FormatNotSupported` instead of panicking. `ClientFormatAny::get_num_components`
+  works for compressed formats instead of panicking.
+- Reading a texture into a pixel buffer that is too small returns `ReadError::BufferTooSmall`
+  instead of panicking.
+- Writing to a range of a buffer waits for all the fences of the GPU commands that use it: a
+  fence that covered the whole range, like the one of a draw command that used the whole buffer,
+  was missed, so a write to a persistent-mapped buffer could race with the GPU (glium#1789).
+- `restore_state` also forgets the vertex array objects of SafeGL, whose element array buffer or
+  attributes the other code may have changed while one was bound, and the uniform values and
+  block bindings that the programs cached, which the other code may have changed too (glium#1696,
+  glium#1867, glium#1417).
+- The documentation explains the stalls caused by writing to buffers that the GPU still reads
+  (glium#1789), and the CPU use of the NVIDIA driver without synchronous debug output
+  (glium#1927).
+- Blits check the rules that made OpenGL raise `GL_INVALID_OPERATION` and copy nothing
+  (glium#653, glium#1748): they return `BlitError::ScaledMultisample`, `SampleCountMismatch`,
+  `MultisampleTarget` (OpenGL ES), `FormatMismatch`, `LinearFilterOnIntegers` or
+  `SameSourceAndTarget` (OpenGL ES). A framebuffer object of SafeGL is read from its first color
+  attachment, instead of the read buffer left by a previous read. The documentation of `fill` says
+  which way it copies.
+- Tessellation works on OpenGL ES 3.2, where it is core, and on OpenGL ES with
+  `GL_EXT_tessellation_shader` or `GL_OES_tessellation_shader`, whose `glPatchParameteri` has
+  another name: SafeGL didn't detect it and returned `DrawError::TessellationNotSupported`.
+- The reflection of a uniform or shader storage block lists the members of its structs in the
+  order of their declaration, instead of the order of the driver (alphabetical on NVIDIA).
+- The binding points of atomic counters are reflected with `glGetProgramResourceiv` on OpenGL ES,
+  which has no `glGetActiveAtomicCounterBufferiv`: the counters were bound at binding point 0,
+  whatever their `layout(binding = N)`.
+- Faces that are counter-clockwise on the target used the stencil write mask of the clockwise
+  faces when the two masks differ.
+- Writing a query result into a buffer that a shader wrote to issues
+  `glMemoryBarrier(GL_QUERY_BUFFER_BARRIER_BIT)` according to the previous query-buffer barrier,
+  instead of the previous pixel-buffer barrier, which skipped or repeated it.
+- The documentation of sRGB said that SafeGL enables `GL_FRAMEBUFFER_SRGB` by default, while the
+  programs of `Program::from_source` and `program!` output sRGB and draw with it disabled. It
+  now explains both values of `outputs_srgb`, `clear_color_srgb`, and the conversion that OpenGL
+  ES can't turn off without `GL_EXT_sRGB_write_control` (glium#1115).
+- `Context::rebuild` compares the version and the extensions of the new context with the first
+  one: it compared the values that glow read from the first context, so it never refused a
+  context. It also sets up the debug output and the seamless cube maps of the new context, and
+  turns off the debug output of the previous one, whose messages would have reached a SafeGL
+  context that could be gone. `Backend::create_glow_context` is called again for the new context.
+- With the default `DebugCallbackBehavior::DebugMessageOnError`, the driver no longer generates the
+  debug messages of low severity and the notifications, which the callback ignores: the NVIDIA
+  driver formatted one for every buffer it created, and crashed doing it once while another thread
+  created a context.
+- Vertex attributes of type `F10F11F11UnsignedIntReversed` require OpenGL 4.4 or
+  `GL_ARB_vertex_type_10f_11f_11f_rev`, and double-precision attributes OpenGL 4.1 or
+  `GL_ARB_vertex_attrib_64bit`, instead of being accepted by every desktop context. Fixed-point
+  attributes (`FixedFloatI16U16`) and program binaries require OpenGL 4.1 or one of
+  `GL_ARB_ES2_compatibility` / `GL_ARB_get_program_binary` on desktop OpenGL.
+- On OpenGL ES 3.2, or with the geometry shader and tessellation extensions, index buffers of
+  adjacency primitives and patches are accepted, and tessellation shaders are created with
+  `GL_EXT_tessellation_shader` too: only `GL_OES_tessellation_shader` was checked.
+- Multi-draw indirect draws use the `...EXT` entry points of `GL_EXT_multi_draw_indirect` on
+  OpenGL ES, instead of the desktop ones that the driver doesn't have.
+- GLSL 4.60 is among the supported GLSL versions on OpenGL 4.6, so `program!` can choose it.
+- `Capabilities::max_texture_buffer_size` is given on OpenGL ES 3.2, where buffer textures are
+  core, and the sRGB encoding of the default framebuffer is read from its attachment on every
+  context, instead of `GL_FRAMEBUFFER_SRGB_CAPABLE_EXT`, which the core profile doesn't have.
+- Creating a `BufferTexture` without buffer texture support (OpenGL ES 3.0 and 3.1 without
+  `GL_EXT_texture_buffer`) returns `TextureCreationError::NotSupported`, instead of the
+  `BufferTypeNotSupported` of the buffer it starts with.
+- Anisotropic filtering works on OpenGL 4.6, where it is core, and with
+  `GL_ARB_texture_filter_anisotropic`: `Capabilities::max_texture_max_anisotropy` was `None` and
+  samplers ignored their anisotropy unless the driver listed `GL_EXT_texture_filter_anisotropic`.
+- Checking whether the context is lost calls the `glGetGraphicsResetStatus` of the context: on
+  OpenGL ES 3.0 and 3.1 with `GL_KHR_robustness` it is `glGetGraphicsResetStatusKHR`, while SafeGL
+  called the unsuffixed name, which panics when the driver doesn't export it.
+  `Capabilities::can_lose_context` reads the reset strategy of OpenGL ES 3.2 contexts without
+  robustness extensions, and an unknown strategy is reported as `false` instead of panicking.
+- Programs whose interleaved transform feedback varyings contain `gl_SkipComponents1` to `4` or
+  `gl_NextBuffer` are created, with their buffers, offsets and strides reflected, instead of
+  panicking on these names.
+- The debug callback receives the messages with the length the driver gives: the messages of
+  debug groups and inserted messages aren't null-terminated with some drivers, which made the
+  callback read past them.
+- `Context::insert_debug_marker` works on OpenGL ES 3.0 and 3.1 with `GL_KHR_debug`, instead of
+  returning `Err` there.
+- `debug::TimestampQuery::get` and `is_ready` unbind the query buffer first: after a query wrote to
+  a buffer, they made OpenGL write the timestamp in that buffer and returned 0.
+- `is_ready` returns `true` for a query that never began, whose result `get` returns at once,
+  instead of `false` forever.
+- Memory barriers cover every use of what shaders write: buffer copies, transform feedback
+  buffers and buffer textures after storage writes, textures drawn to or read through
+  framebuffers, uploaded, downloaded or given mipmaps after image stores (also at the `gl42` and
+  `gles31` levels, where only clears and copies had the barrier), and persistent mappings, which
+  now wait for their barrier before the CPU reads them.
+- `restore_state` restores `GL_PRIMITIVE_RESTART_FIXED_INDEX` on OpenGL 4.0 to 4.2 with
+  `GL_ARB_ES3_compatibility`, where SafeGL uses it.
+- Programs that don't write `gl_PointSize` disable `GL_PROGRAM_POINT_SIZE` again after a program
+  that writes it, where they kept it and drew points of an undefined size.
+- The resources of programs linked from SPIR-V on drivers that drop the names of the modules,
+  like Mesa, were all named with the empty string and overwrote each other: only one uniform,
+  block or attribute was left.
+- A SPIR-V entry point name with a nul character returns an error instead of panicking, and the
+  shader objects of SPIR-V modules that fail to compile are deleted.
+- Subroutine uniforms are reflected for programs with a single shader when it isn't a compute
+  shader.
+- Fragment shaders that redeclare a built-in output, like `layout(depth_greater) out float
+  gl_FragDepth`, link: SafeGL gave the built-in output a location like the other outputs, which
+  OpenGL refuses.
+- On drivers below the version of a feature that have it through an extension, or without it:
+  - atomic counters are reflected without the program interface query, where the first
+    `atomic_uint` panicked;
+  - textures made without `GL_ARB_texture_storage` get every face of cube maps, where
+    `glTexImage2D(GL_TEXTURE_CUBE_MAP)` left them without storage, and every level of empty
+    mipmaps;
+  - SPIR-V shaders are specialized with `glSpecializeShaderARB`, where the core function panicked
+    on its unloaded pointer;
+  - the debug callback is installed with the core functions from OpenGL 4.3 instead of 4.5;
+  - the robust access of desktop contexts with `GL_KHR_robustness` is read from the context
+    flags, and the release behavior is queried from OpenGL 4.5 and never panics on its value;
+  - buffers use `glNamedBufferStorage` only with buffer storage, a persistent mapping that fails
+    returns `BufferCreationError::OutOfMemory` instead of panicking, and a mapping whose pointer
+    isn't aligned for its content is copied to aligned memory;
+  - an empty buffer of commands draws nothing instead of asking for multidraw.
+- The levels of cube maps are queried through their faces, so their formats are found without
+  direct state access, and their compressed data is read face by face, sized by its blocks
+  (NVIDIA gives the size of the whole cube map for each face).
+- Draws of ranges use `DrawParameters::base_instance`, drawing the ranges one by one.
+- Render buffers can be outputs of `MultiOutputFrameBuffer`, where they reached `panic!()`.
+- Reads through framebuffers of images that can't be rendered to (compressed, `F9F9F9`, formats
+  that OpenGL ES doesn't render) return `ReadError::NotRenderable` instead of zeros. On desktop
+  OpenGL, the whole-texture reads of 2D textures (`read`, `read_as`, `read_to_pixel_buffer`) read
+  the level with `glGetTexImage`, so compressed and `F9F9F9` textures are read.
+- `restore_state` resets every pixel store parameter that other code may change (row lengths,
+  image heights, skips, compressed block parameters, byte orders), where it only reset the
+  alignments.
+- Draws that WebGL refuses return errors instead of raising WebGL errors and drawing nothing:
+  - stencil faces with different reference values or masks: `DrawError::StencilFacesMismatch`
+    (SafeGL gives the tests that always pass or fail the mask of the other face, which they
+    don't read);
+  - a color blending function with a constant color factor and a constant alpha factor:
+    `DrawError::BlendConstantsMismatch`;
+  - a depth range whose near value is above its far value: `DrawError::InvalidDepthRange`;
+  - `PrimitiveRestart::Disabled` with an index buffer that may hold the largest index value,
+    at which WebGL always restarts: `DrawError::PrimitiveRestartAlwaysOn`. Index buffers track
+    whether they may hold it, from the data written to them;
+  - link locations whose name starts with `webgl_` or `_webgl_`, or is longer than 1024 bytes:
+    `ProgramCreationError::InvalidLinkLocation`.
+- A draw that samples a level of a texture that it renders to returns the new
+  `DrawError::FeedbackLoop`, outside of the levels given to `set_mipmap_range`, except where
+  texture barriers make it defined (OpenGL 4.5, `GL_ARB_texture_barrier`,
+  `GL_NV_texture_barrier`): WebGL refused the draw, and OpenGL left its result undefined.
+- On WebGL, depth textures sampled without a depth comparison use nearest filters, since WebGL
+  can't filter them: they read as zero with linear filters.
+- On WebGL, `SyncFence::wait_timeout` with a timeout calls `glFinish` and returns `Signaled`,
+  like `wait`, instead of timing out: WebGL only signals fences in a later task of the event loop.
+  `is_signaled` and `wait_timeout` see the fences that a `glFinish` completed (`wait`,
+  `Context::finish`) as signaled.
+- Framebuffers refuse the textures whose format can't be rendered to (compressed, `F9F9F9`, or
+  on OpenGL ES and WebGL the formats that need an extension, such as the float formats without
+  `GL_EXT_color_buffer_float`) with the new `ValidationError::FormatNotRenderable`, also when the
+  driver would accept them through an extension that SafeGL treats as missing.
+- On OpenGL ES and WebGL, a draw that blends into a color attachment of 32-bit floats without
+  `GL_EXT_float_blend` returns the new `DrawError::FloatBlendNotSupported` instead of raising an
+  error, and 32-bit float textures are sampled without filtering without
+  `GL_OES_texture_float_linear`, where they read as zero.
+- Textures with fewer mipmap levels than down to 1x1 (`EmptyMipmapsMax`,
+  `AutoGeneratedMipmapsMax`) are complete without texture storage (below OpenGL 4.2 without
+  `GL_ARB_texture_storage`): their last level is `GL_TEXTURE_MAX_LEVEL`, where it was 1000, so
+  that they sampled as black, their levels other than the first were incomplete framebuffer
+  attachments, and mipmap generation went down to 1x1.
+- Programs with uniform blocks are created in browsers, where they panicked: glow doesn't have
+  `glGetActiveUniformsiv` there, and SafeGL calls the browser's `getActiveUniforms`.
+- Shaders whose `#version` comes after blank lines or indentation compile in browsers, which
+  only accept it on the first line: SafeGL moves it there, followed by a `#line` that keeps the
+  line numbers of the errors.
+
+## [0.2.0]
+
 Additions:
 
 - `DrawParameters::alpha_to_coverage`, `sample_shading` (`glMinSampleShading`) and `sample_mask`

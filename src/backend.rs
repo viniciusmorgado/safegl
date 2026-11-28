@@ -62,8 +62,9 @@ pub unsafe trait Backend {
 
     /// Creates the `glow` context used to issue OpenGL calls.
     ///
-    /// Called once, after the context has been made current. The default implementation loads
-    /// the functions with `get_proc_address`.
+    /// Called after the context has been made current, when SafeGL is created and when its
+    /// context is rebuilt. The default implementation loads the functions with
+    /// `get_proc_address`.
     #[cfg(not(all(target_family = "wasm", not(target_os = "emscripten"))))]
     unsafe fn create_glow_context(&self) -> glow::Context {
         glow::Context::from_loader_function(|symbol| self.get_proc_address(symbol))
@@ -71,9 +72,17 @@ pub unsafe trait Backend {
 
     /// Creates the `glow` context used to issue OpenGL calls.
     ///
-    /// Called once, after the context has been made current.
+    /// Called after the context has been made current, when SafeGL is created and when its
+    /// context is rebuilt.
     #[cfg(all(target_family = "wasm", not(target_os = "emscripten")))]
     unsafe fn create_glow_context(&self) -> glow::Context;
+
+    /// Returns the browser's WebGL 2 context, the one that `create_glow_context` wraps.
+    ///
+    /// SafeGL calls it for the WebGL functions that glow doesn't have, and to enable the WebGL
+    /// extensions that it uses.
+    #[cfg(safegl_browser)]
+    fn webgl2_context(&self) -> web_sys::WebGl2RenderingContext;
 
     /// Returns the dimensions of the window, or screen, etc.
     fn get_framebuffer_dimensions(&self) -> (u32, u32);
@@ -112,6 +121,11 @@ where
 
     unsafe fn create_glow_context(&self) -> glow::Context {
         self.deref().create_glow_context()
+    }
+
+    #[cfg(safegl_browser)]
+    fn webgl2_context(&self) -> web_sys::WebGl2RenderingContext {
+        self.deref().webgl2_context()
     }
 
     fn get_framebuffer_dimensions(&self) -> (u32, u32) {

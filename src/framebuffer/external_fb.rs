@@ -10,6 +10,7 @@ use crate::context::Context;
 use crate::gl;
 use crate::ops;
 use crate::uniforms;
+use crate::BlitError;
 use crate::BlitTarget;
 use crate::ContextExt;
 use crate::FboAttachments;
@@ -18,10 +19,12 @@ use crate::ToGlEnum;
 use crate::{BlitMask, DrawParameters};
 
 use crate::DrawError;
-use crate::{Program, Surface};
+use crate::Surface;
 
 use crate::fbo;
-use crate::framebuffer::{InvalidateAttachments, MultiOutputFrameBuffer, SimpleFrameBuffer};
+#[cfg(any(safegl_gl43, safegl_gles30, safegl_webgl))]
+use crate::framebuffer::InvalidateAttachments;
+use crate::framebuffer::{MultiOutputFrameBuffer, SimpleFrameBuffer};
 use crate::index;
 use crate::uniforms::MagnifySamplerFilter;
 use crate::vertex;
@@ -132,6 +135,8 @@ impl ExternalFramebuffer {
     ///
     /// This is only a hint: it does nothing without OpenGL 4.3, OpenGL ES 3.0 or
     /// `GL_ARB_invalidate_subdata`.
+    #[cfg(any(safegl_gl43, safegl_gles30, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles30, safegl_webgl))))]
     pub fn invalidate(&self, which: InvalidateAttachments) {
         let mut ctxt = self.context.make_current();
         unsafe {
@@ -139,7 +144,23 @@ impl ExternalFramebuffer {
         }
     }
 
+    /// Returns the position of each sample inside the pixels, from `[0.0, 0.0]` (the lower left
+    /// corner) to `[1.0, 1.0]`, as the GPU places them (`glGetMultisamplefv(GL_SAMPLE_POSITION)`).
+    /// The list is empty if the framebuffer isn't multisampled.
+    ///
+    /// Needs OpenGL ES 3.1 on OpenGL ES.
+    #[cfg(any(safegl_desktop, safegl_gles31))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_desktop, safegl_gles31))))]
+    pub fn sample_positions(
+        &self,
+    ) -> Result<Vec<[f32; 2]>, crate::framebuffer::SamplePositionsNotSupportedError> {
+        let mut ctxt = self.context.make_current();
+        fbo::sample_positions(&mut ctxt, self.get_attachments())
+    }
+
     /// Like `invalidate`, but only inside `rect` (`glInvalidateSubFramebuffer`).
+    #[cfg(any(safegl_gl43, safegl_gles30, safegl_webgl))]
+    #[cfg_attr(docsrs, doc(cfg(any(safegl_gl43, safegl_gles30, safegl_webgl))))]
     pub fn invalidate_rect(&self, which: InvalidateAttachments, rect: &Rect) {
         let mut ctxt = self.context.make_current();
         unsafe {
@@ -189,11 +210,11 @@ impl Surface for ExternalFramebuffer {
         self.stencil_buffer_bits
     }
 
-    fn draw<'a, 'b, V, I, U>(
+    fn draw<'a, 'b, 'p, V, I, U>(
         &mut self,
         vertex_buffer: V,
         index_buffer: I,
-        program: &Program,
+        program: impl Into<crate::program::DrawProgram<'p>>,
         uniforms: &U,
         draw_parameters: &DrawParameters<'_>,
     ) -> Result<(), DrawError>
@@ -226,7 +247,7 @@ impl Surface for ExternalFramebuffer {
             self.get_attachments(),
             vertex_buffer,
             index_buffer.into(),
-            program,
+            program.into(),
             uniforms,
             draw_parameters,
             self.get_dimensions(),
@@ -240,7 +261,8 @@ impl Surface for ExternalFramebuffer {
         target: &S,
         target_rect: &BlitTarget,
         filter: uniforms::MagnifySamplerFilter,
-    ) where
+    ) -> Result<(), BlitError>
+    where
         S: Surface,
     {
         target.blit_from_external_framebuffer(self, source_rect, target_rect, filter)
@@ -249,13 +271,15 @@ impl Surface for ExternalFramebuffer {
     #[inline]
     fn blit_buffers_from_frame(
         &self,
+        source: &Context,
         source_rect: &Rect,
         target_rect: &BlitTarget,
         filter: MagnifySamplerFilter,
         mask: BlitMask,
-    ) {
+    ) -> Result<(), BlitError> {
         ops::blit(
             &self.context,
+            source,
             fbo::FramebufferTarget::Raw(None),
             self.get_attachments(),
             mask.to_glenum(),
@@ -273,9 +297,10 @@ impl Surface for ExternalFramebuffer {
         target_rect: &BlitTarget,
         filter: MagnifySamplerFilter,
         mask: BlitMask,
-    ) {
+    ) -> Result<(), BlitError> {
         ops::blit(
             &self.context,
+            source.get_fbo_context(),
             source.get_attachments(),
             self.get_attachments(),
             mask.to_glenum(),
@@ -293,9 +318,10 @@ impl Surface for ExternalFramebuffer {
         target_rect: &BlitTarget,
         filter: MagnifySamplerFilter,
         mask: BlitMask,
-    ) {
+    ) -> Result<(), BlitError> {
         ops::blit(
             &self.context,
+            source.get_fbo_context(),
             source.get_attachments(),
             self.get_attachments(),
             mask.to_glenum(),
@@ -313,9 +339,50 @@ impl Surface for ExternalFramebuffer {
         target_rect: &BlitTarget,
         filter: MagnifySamplerFilter,
         mask: BlitMask,
-    ) {
+    ) -> Result<(), BlitError> {
         ops::blit(
             &self.context,
+            source.get_fbo_context(),
+            source.get_attachments(),
+            self.get_attachments(),
+            mask.to_glenum(),
+            source_rect,
+            target_rect,
+            filter.to_glenum(),
+        )
+    }
+
+    fn blit_buffers_from_default_framebuffer(
+        &self,
+        source: &crate::framebuffer::DefaultFramebuffer,
+        source_rect: &Rect,
+        target_rect: &BlitTarget,
+        filter: MagnifySamplerFilter,
+        mask: BlitMask,
+    ) -> Result<(), BlitError> {
+        ops::blit(
+            &self.context,
+            source.get_fbo_context(),
+            source.get_attachments(),
+            self.get_attachments(),
+            mask.to_glenum(),
+            source_rect,
+            target_rect,
+            filter.to_glenum(),
+        )
+    }
+
+    fn blit_buffers_from_layered_framebuffer(
+        &self,
+        source: &crate::framebuffer::LayeredFrameBuffer<'_>,
+        source_rect: &Rect,
+        target_rect: &BlitTarget,
+        filter: MagnifySamplerFilter,
+        mask: BlitMask,
+    ) -> Result<(), BlitError> {
+        ops::blit(
+            &self.context,
+            source.get_fbo_context(),
             source.get_attachments(),
             self.get_attachments(),
             mask.to_glenum(),
@@ -327,6 +394,11 @@ impl Surface for ExternalFramebuffer {
 }
 
 impl FboAttachments for ExternalFramebuffer {
+    #[inline]
+    fn get_fbo_context(&self) -> &Context {
+        &self.context
+    }
+
     #[inline]
     fn get_attachments(&self) -> fbo::FramebufferTarget<'_> {
         fbo::FramebufferTarget::Raw(Some(self.id))
